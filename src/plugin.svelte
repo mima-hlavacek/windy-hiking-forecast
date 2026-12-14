@@ -28,35 +28,69 @@
         {/if}
 
         <DitherLegend {entry} {sets} {unitsRevision} />
-        <ThresholdEditor
-            {entry}
-            {sets}
-            {unitsRevision}
-            collapsed={isMobileOrTablet}
-            on:preview={event => applySets(event.detail)}
-            on:save={event => saveOverride(event.detail.pattern, event.detail.override)}
-            on:reset={resetOverrides}
-        />
     {:else}
         <div class="slo-notice">This Windy version offers no layer the plugin can draw</div>
     {/if}
-    <details class="slo-settings">
-        <summary>Settings</summary>
-        {#each rememberOptions as option (option.key)}
-            <label>
-                <input
-                    type="checkbox"
-                    checked={settings[option.key]}
-                    on:change={event => storeSettings({
-                        ...settings,
-                        [option.key]: event.currentTarget.checked,
-                    })}
-                />
-                {option.label}
-            </label>
-        {/each}
-    </details>
+    <button
+        type="button"
+        class="slo-button slo-open-settings"
+        aria-haspopup="dialog"
+        on:click={() => settingsDialog.showModal()}
+    >
+        <span aria-hidden="true">&#x2699;&#xfe0e;</span>
+        Settings
+    </button>
 </section>
+
+<!-- The dialog keeps Windy's map shortcuts from handling keystrokes while it is open. -->
+<!-- svelte-ignore a11y-no-noninteractive-element-interactions -->
+<dialog
+    class="slo-dialog"
+    aria-labelledby="slo-dialog-title"
+    bind:this={settingsDialog}
+    on:keydown|stopPropagation
+>
+    <header class="slo-dialog-header">
+        <h2 id="slo-dialog-title">Settings</h2>
+        <button
+            type="button"
+            class="slo-button slo-dialog-done"
+            on:click={() => settingsDialog.close()}
+        >
+            Done
+        </button>
+    </header>
+    <div class="slo-dialog-body">
+        {#if entry && sets}
+            <ThresholdEditor
+                {entry}
+                {sets}
+                {unitsRevision}
+                collapsed={isMobileOrTablet}
+                on:preview={event => applySets(event.detail)}
+                on:save={event => saveOverride(event.detail.pattern, event.detail.override)}
+                on:reset={resetOverrides}
+            />
+        {/if}
+        <details class="slo-settings" open>
+            <summary>Settings</summary>
+            {#each rememberOptions as option (option.key)}
+                <label>
+                    <input
+                        type="checkbox"
+                        checked={settings[option.key]}
+                        on:change={event =>
+                            storeSettings({
+                                ...settings,
+                                [option.key]: event.currentTarget.checked,
+                            })}
+                    />
+                    {option.label}
+                </label>
+            {/each}
+        </details>
+    </div>
+</dialog>
 
 <script lang="ts">
     import bcast from '@windy/broadcast';
@@ -163,6 +197,7 @@
     let unitsRevision = 0;
     // Why the dithered layer isn't drawn.
     let notice: typeof NOT_AVAILABLE | typeof LOAD_FAILED | null = null;
+    let settingsDialog: HTMLDialogElement;
 
     let isMounted = false;
     let patternLayer: DitherTileLayer | null = null;
@@ -829,15 +864,9 @@
 </script>
 
 <style lang="less">
-    /* The embedded and the small mobile pane are 200px high at most, including their own padding,
-       and taller content overflows onto the map controls. */
     .slo-panel {
         box-sizing: border-box;
-        max-height: 186px;
-        overflow-y: auto;
-        padding: 6px 12px;
-        scrollbar-width: thin;
-        scrollbar-color: rgba(255, 255, 255, 0.3) transparent;
+        padding: 4px 12px;
     }
 
     .slo-selector {
@@ -845,6 +874,25 @@
         align-items: center;
         gap: 8px;
         margin-bottom: 6px;
+        font-size: 11px;
+    }
+
+    .slo-button {
+        flex-shrink: 0;
+        padding: 2px 6px;
+        border: 1px solid rgba(255, 255, 255, 0.25);
+        border-radius: 4px;
+        background: rgba(255, 255, 255, 0.1);
+        color: inherit;
+        font: inherit;
+        cursor: pointer;
+    }
+
+    .slo-open-settings {
+        display: flex;
+        width: fit-content;
+        align-items: center;
+        gap: 4px;
         font-size: 11px;
     }
 
@@ -871,6 +919,61 @@
         margin-bottom: 6px;
         font-size: 11px;
         color: #f2c94c;
+    }
+
+    .slo-dialog {
+        position: fixed;
+        inset: 0;
+        box-sizing: border-box;
+        width: min(420px, calc(100% - 24px));
+        max-width: none;
+        max-height: calc(100dvh - 24px);
+        margin: auto;
+        padding: 0;
+        overflow: hidden;
+        border: 1px solid rgba(255, 255, 255, 0.2);
+        border-radius: 10px;
+        background: #292929;
+        color: #fff;
+        color-scheme: dark;
+        box-shadow: 0 12px 40px rgba(0, 0, 0, 0.4);
+    }
+
+    .slo-dialog[open] {
+        display: flex;
+        flex-direction: column;
+    }
+
+    .slo-dialog::backdrop {
+        background: rgba(0, 0, 0, 0.42);
+    }
+
+    .slo-dialog-header {
+        display: flex;
+        flex-shrink: 0;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        padding: 10px 16px;
+        border-bottom: 1px solid rgba(255, 255, 255, 0.15);
+    }
+
+    .slo-dialog-header h2 {
+        margin: 0;
+        font-size: 16px;
+        font-weight: 600;
+    }
+
+    .slo-dialog-done {
+        min-height: 32px;
+        padding-inline: 12px;
+    }
+
+    .slo-dialog-body {
+        min-height: 0;
+        padding: 12px 16px;
+        overflow: auto;
+        overscroll-behavior: contain;
     }
 
     .slo-settings {

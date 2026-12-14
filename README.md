@@ -19,6 +19,9 @@ Windy's tile interpolator from the same data tiles.
 
 ## Panel
 
+**Settings** opens a dialog for editing the pattern and choosing which layers to remember.
+**Done** or Escape closes the dialog.
+
 - **Dithered layer:** offers every Windy layer that has one value per pixel, in the order of
   Windy's overlay menu. Examples are temperature, wind, waves, pressure, air quality and fuel
   moisture. It also offers clouds with rain, categorical layers such as UV index, fog and drought
