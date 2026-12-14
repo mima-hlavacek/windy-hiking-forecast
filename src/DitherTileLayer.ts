@@ -1,58 +1,31 @@
-import { addTileAuthParams } from '@windy/authParams';
-import { layerOrder } from '@windy/map';
-import { getDataZoom } from '@windy/renderUtils';
+import layerOrder from '@windy/layerOrder';
 import { globalProducts } from '@windy/rootScope';
 import products from '@windy/products';
-import { applyUrlTemplate } from '@windy/tileHelpers';
-import { extractTileHeader } from '@windy/tileLayerSource';
-import { imageBitmapToUint8Array } from '@windy/TileLayerUtils';
+import { makeTileLayerCache } from '@windy/tileHelpers';
+import { tileLayerInterpolator } from '@windy/tileInterpolator';
 import { PatternShader } from './patternShader';
-import {
-    dataTileWindow,
-    decodeTile,
-    packedChannels,
-    packTile,
-    sampleBilinear,
-    samplePosition,
-} from './tileDecoding';
-import type { CatalogueEntry } from './catalogue';
+import { passthroughParams, patternRanges, pickerParams, rangesKey } from './passthrough';
+import type { PatternRenderParams } from './catalogue';
+import type { NoDataRule, PatternRanges } from './passthrough';
 import type { PatternTile } from './patternShader';
 import type { DitherSets } from './thresholds';
-import type { DecodedTile, PackedTile } from './tileDecoding';
+import type {
+    InterpolatorPossibleReturns,
+    RGBNumValues,
+} from '@windy/d.ts.files/interpolatorTypes.d';
 import type { FullRenderParameters, LatLon } from '@windy/interfaces.d';
+import type { Cache, ReadyTile } from '@windy/tileHelpers';
 
-// Decoded and transformed R, G and B at a point, as an overlay's createPickerHTML takes them.
-export type PickerSample = [number, number, number] | 'noData';
+// makeTileLayerCache's result with its tile cache typed by `declarations/`: the devtools' typings
+// refer to a `@leafletGl` module they don't provide.
+type PassthroughCache = Omit<Cache<ReadyTile>, 'cache'> & { cache: L.TileCache<ReadyTile> };
 
-export type DitherSource = Pick<CatalogueEntry, 'kind' | 'valueSource' | 'noData'>;
-
-// One data tile, decoded once and shared by every map tile it covers.
-interface DataTile {
-    decoded: DecodedTile;
-    packed: PackedTile;
-}
-
-// A map tile's hold on its data tile; null when Windy has no such data tile.
-type DataTileToken = L.CacheAllocationToken<DataTile | null>;
-
-interface MapTile {
-    pattern: PatternTile;
-    decoded: DecodedTile;
-    dataX: number;
-    dataY: number;
-    dataZ: number;
-    dataTile: DataTileToken;
-}
-
-// The layer's tiles while it is on a map. The map tiles follow the view. Each holds its data tile
-// in a reference-counted cache, which frees a data tile shortly after no map tile holds it any
-// more and cancels its download once no map tile waits for it.
-interface Tiles {
-    mapTiles: L.TileCache<MapTile> & TileDeletion;
-    dataTiles: L.ReferenceCountedCache<string, DataTile | null>;
-    // Map tiles (by L.getCoordsKey) whose data tile failed to download, for as long as they're
-    // cached without data. They are loaded again when the map moves while they are in view.
-    failed: Set<string>;
+// Each pattern's layer as Windy's tile preprocessor passes its values through, one texture per map
+// tile. The caches follow the view and hold their data tiles in Windy's shared tile source, so a
+// layer the map also shows is downloaded once.
+interface PatternCaches {
+    primary: PassthroughCache;
+    secondary: PassthroughCache | null;
 }
 
 // leaflet-gl's methods for placing MapLibre layers into Windy's draw-order buckets (`layerOrder`).
@@ -61,12 +34,6 @@ interface Tiles {
 interface OrderedLayers {
     addMapLibreOrderedLayerToBucket(layer: L.CustomLayerInterface, bucketId: number): void;
     removeMapLibreOrderedLayer(layerId: string): void;
-}
-
-// leaflet-gl's TileCache method for deleting one tile at once, missing from `declarations/` as
-// `OrderedLayers` is.
-interface TileDeletion {
-    forceDeleteTile(coords: L.Coords): void;
 }
 
 type TileCoverage = 'full' | 'empty' | Uint8Array;
@@ -79,41 +46,39 @@ const PRODUCT_COVERAGE_CACHE_LIMIT = 1024;
 // danger), so the pattern goes above it to stay visible wherever its own layer has data, and below
 // the basemap so that borders and labels stay readable. The particles end up under the pattern.
 const PATTERN_BUCKET = (layerOrder.LANDMASK_SEAMASK + layerOrder.BASE_MAP) / 2;
-// Pauses before downloading a data tile again after a network or server error.
-const RETRY_DELAYS_MS = [500, 2000];
 const GLOBAL_PRODUCTS = new Set<string>(globalProducts);
 const productCoverageCache = new Map<string, TileCoverage>();
 
-// A data tile that couldn't be downloaded, as opposed to one that doesn't exist.
-class DownloadError extends Error {}
-
 export default class DitherTileLayer extends L.Layer {
-    private readonly params: FullRenderParameters;
-    private readonly source: DitherSource;
+    private readonly params: PatternRenderParams;
+    private readonly noData: NoDataRule;
+    // The value ranges the tiles are preprocessed with, for the layer's whole life.
+    private readonly ranges: PatternRanges;
     private readonly shaderLayerId = `dither-pattern-${Math.random().toString(36).slice(2)}`;
     private sets: DitherSets;
     private shader: PatternShader | null = null;
-    // Created when the layer is added and disposed when it's removed, so a removed layer keeps no
-    // timers, downloads or decoded tiles alive.
-    private tiles: Tiles | null = null;
+    // Created when the layer is added and destroyed when it's removed, so a removed layer keeps no
+    // downloads or textures alive.
+    private caches: PatternCaches | null = null;
     patternOpacity = 1;
     readonly renderKey: string;
 
     constructor(
         renderKey: string,
-        params: FullRenderParameters,
-        source: DitherSource,
+        params: PatternRenderParams,
+        noData: NoDataRule,
         sets: DitherSets,
     ) {
         super();
         this.renderKey = renderKey;
         this.params = params;
-        this.source = source;
+        this.noData = noData;
         this.sets = sets;
+        this.ranges = patternRanges(sets);
     }
 
     onAdd(map: L.LeafletGlMap): this {
-        this.tiles = this.createTiles();
+        this.caches = this.createCaches();
         map.maplibreMap.on('move', this.updateTiles);
         this.updateTiles();
         (map as L.LeafletGlMap & OrderedLayers).addMapLibreOrderedLayerToBucket(
@@ -126,16 +91,19 @@ export default class DitherTileLayer extends L.Layer {
     onRemove(map: L.LeafletGlMap): this {
         (map as L.LeafletGlMap & OrderedLayers).removeMapLibreOrderedLayer(this.shaderLayerId);
         map.maplibreMap.off('move', this.updateTiles);
-        const tiles = this.tiles;
-        if (tiles) {
-            // Deleting the map tiles hands their data tiles back, so the data cache goes last.
-            tiles.mapTiles.dispose();
-            this.tiles = null;
-            tiles.dataTiles.dispose();
+        if (this.caches) {
+            cacheList(this.caches).forEach(cache => cache.destroy());
+            this.caches = null;
         }
         return this;
     }
 
+    // Whether the layer's tiles fit the value ranges of `sets`. Sets that don't fit need a new layer.
+    fits(sets: DitherSets): boolean {
+        return rangesKey(patternRanges(sets)) === rangesKey(this.ranges);
+    }
+
+    // Only for sets the layer fits.
     setSets(sets: DitherSets): void {
         this.sets = sets;
         this.shader?.setSets(sets);
@@ -147,20 +115,21 @@ export default class DitherTileLayer extends L.Layer {
         this.repaint();
     }
 
-    // Resolves once every tile in view has settled: true when any of them loaded, with data or
-    // without (where Windy has none), and false when all of them failed to download even after
-    // retries (offline, for example). Also false when the wait is aborted or the layer is removed.
+    // Resolves once every tile in view has settled in every cache: true when any of them can be
+    // drawn or lies outside the model's coverage, and false when none of them loaded (all
+    // downloads failed, offline for example). Also false when the wait is aborted or the layer is
+    // removed.
     waitForVisibleTiles(abort?: AbortSignal): Promise<boolean> {
-        const tiles = this.tiles;
-        if (!tiles || abort?.aborted) {
+        if (!this.caches || abort?.aborted) {
             return Promise.resolve(false);
         }
 
         const layer = this;
-        const { mapTiles, failed } = tiles;
+        const caches = this.caches;
+        const tileCaches = cacheList(caches).map(({ cache }) => cache);
         return new Promise(resolve => {
             function finish(ready: boolean) {
-                mapTiles.off('alltilesloaded', check);
+                tileCaches.forEach(cache => cache.off('alltilesloaded', check));
                 layer.off('remove', cancel);
                 abort?.removeEventListener('abort', cancel);
                 resolve(ready);
@@ -170,80 +139,62 @@ export default class DitherTileLayer extends L.Layer {
                 finish(false);
             }
 
-            // The tile cache fires 'alltilesloaded' whenever its last pending tile settles. Failed
-            // tiles that left the view stay cached for a while and don't count.
+            // A tile cache fires 'alltilesloaded' whenever its last pending tile settles.
             function check() {
-                if (mapTiles.requestedTilesCount > 0 && mapTiles.pendingTilesCount === 0) {
-                    finish(layer.tilesInView().some(coords => !failed.has(L.getCoordsKey(coords))));
+                const settled = tileCaches.every(
+                    cache => cache.requestedTilesCount > 0 && cache.pendingTilesCount === 0,
+                );
+                if (settled) {
+                    finish(
+                        layer
+                            .tilesInView()
+                            .some(
+                                coords =>
+                                    layer.coverageAt(coords) === 'empty' ||
+                                    layer.drawableTile(caches, coords) !== null,
+                            ),
+                    );
                 }
             }
 
-            mapTiles.on('alltilesloaded', check);
+            tileCaches.forEach(cache => cache.on('alltilesloaded', check));
             layer.on('remove', cancel);
             abort?.addEventListener('abort', cancel);
             check();
         });
     }
 
-    sampleAt(lat: number, lon: number, mapZoom: number): PickerSample | null {
-        if (!pointIsInProductBounds(this.params, { lat, lon })) {
-            return 'noData';
-        }
-
-        const { mercX, mercY } = getMercatorCoords(lat, lon);
-        const tile = this.findLoadedTileAtLatLon(mercX, mercY, mapZoom);
-        return tile ? sampleMapTile(tile, mercX, mercY, this.source) : null;
-    }
-
-    async awaitSampleAt(
-        lat: number,
-        lon: number,
-        mapZoom: number,
-        abort?: AbortSignal,
-    ): Promise<PickerSample | null> {
-        if (!pointIsInProductBounds(this.params, { lat, lon })) {
-            return 'noData';
-        }
-
-        const { mercX, mercY } = getMercatorCoords(lat, lon);
-        const loadedTile = this.findLoadedTileAtLatLon(mercX, mercY, mapZoom);
-        if (loadedTile) {
-            return sampleMapTile(loadedTile, mercX, mercY, this.source);
-        }
-
-        const mapTiles = this.tiles?.mapTiles;
-        if (!mapTiles) {
+    // The decoded R, G and B at a point, as the overlay's createPickerHTML takes them, read by
+    // Windy's interpolator from the data tiles this layer holds. Null where the layer has no data,
+    // and when no data tile is loaded for the point before `abort`.
+    async sampleAt({ lat, lon }: LatLon, abort: AbortController): Promise<RGBNumValues | null> {
+        const { primary } = this.params;
+        if (!pointIsInProductBounds(primary, { lat, lon })) {
             return null;
         }
-        const zoom = tileZoom(mapZoom);
-        const coords = getTileCoordsAtZoom(mercX, mercY, zoom);
-        const awaitedTile = await mapTiles.awaitTile({ ...coords, z: zoom }, abort);
-        if (awaitedTile.status !== 'success') {
-            return null;
-        }
-
-        return sampleMapTile(awaitedTile.tile, mercX, mercY, this.source);
+        const { mercX, mercY } = getMercatorCoords(lat, lon);
+        const values = await tileLayerInterpolator.sampleAtMercator(
+            mercX,
+            mercY,
+            abort,
+            pickerParams(primary, this.noData),
+        );
+        return isRGB(values) ? values : null;
     }
 
     private readonly repaint = () => this.leafletMap?.maplibreMap.triggerRepaint();
 
-    // Loads the tiles in view. Tiles in view whose download failed are loaded again, so that a
-    // network or server error doesn't leave them blank until the layer is replaced.
     private readonly updateTiles = () => {
         const map = this.leafletMap;
-        const tiles = this.tiles;
-        if (!map || !tiles) {
+        if (!map || !this.caches) {
             return;
         }
         const zoom = tileZoom(map.getZoom());
-        const retried = this.tilesInView().filter(coords =>
-            tiles.failed.has(L.getCoordsKey(coords)),
-        );
-        retried.forEach(coords => tiles.mapTiles.forceDeleteTile(coords));
-        tiles.mapTiles.update(map.getTileBounds(zoom), zoom, retried.length > 0);
+        const bounds = map.getTileBounds(zoom);
+        cacheList(this.caches).forEach(({ cache }) => cache.update(bounds, zoom));
     };
 
-    // The map tiles the tile cache loads for the current view, keyed like its own.
+    // The map tiles the tile caches load for the current view, keyed like their own.
     private tilesInView(): L.Coords[] {
         const map = this.leafletMap;
         if (!map) {
@@ -256,25 +207,16 @@ export default class DitherTileLayer extends L.Layer {
         );
     }
 
-    private createTiles(): Tiles {
-        const tiles: Tiles = {
-            dataTiles: new L.ReferenceCountedCache<string, DataTile | null>(
-                url => url,
-                (url, abort) => fetchDataTile(url, this.params, this.source, abort),
-            ),
-            failed: new Set(),
-            mapTiles: new L.TileCache<MapTile>(
-                (coords, abort) => this.loadTile(tiles, coords, abort),
-                (coords, tile) => {
-                    tiles.failed.delete(L.getCoordsKey(coords));
-                    if (tile) {
-                        this.release(tiles, tile.dataTile);
-                    }
-                },
-            ) as L.TileCache<MapTile> & TileDeletion,
+    private createCaches(): PatternCaches {
+        const { primary, secondary } = this.params;
+        const caches: PatternCaches = {
+            primary: makeTileLayerCache(passthroughParams(primary, this.ranges.primary)),
+            secondary:
+                secondary &&
+                makeTileLayerCache(passthroughParams(secondary, this.ranges.secondary)),
         };
-        tiles.mapTiles.on('tileloaded', this.repaint);
-        return tiles;
+        cacheList(caches).forEach(({ cache }) => cache.on('tileloaded', this.repaint));
+        return caches;
     }
 
     private createShaderLayer(map: L.LeafletGlMap): L.CustomLayerInterface {
@@ -283,12 +225,12 @@ export default class DitherTileLayer extends L.Layer {
             type: 'custom',
             renderingMode: '2d',
             onAdd: (_maplibreMap, gl) => {
-                this.shader = new PatternShader(gl);
+                this.shader = new PatternShader(gl, this.ranges);
                 this.shader.setSets(this.sets);
             },
             render: (_gl, options) => {
-                const mapTiles = this.tiles?.mapTiles;
-                if (!this.shader || !mapTiles) {
+                const caches = this.caches;
+                if (!this.shader || !caches) {
                     return;
                 }
                 const zoom = Math.max(0, Math.floor(map.getZoom()));
@@ -305,10 +247,12 @@ export default class DitherTileLayer extends L.Layer {
                         Math.floor(pixels.max.y / tileSize),
                     ),
                 );
-                const tiles = mapTiles.getOrderedTilePyramid(bounds, zoom, 4, 2).flatMap(coords => {
-                    const tile = mapTiles.getData(coords);
-                    return tile ? [{ coords, data: tile.pattern }] : [];
-                });
+                const tiles = caches.primary.cache
+                    .getOrderedTilePyramid(bounds, zoom, 4, 2)
+                    .flatMap(coords => {
+                        const data = this.drawableTile(caches, coords);
+                        return data ? [{ coords, data }] : [];
+                    });
                 this.shader.render(
                     options.modelViewProjectionMatrix,
                     tiles,
@@ -323,95 +267,33 @@ export default class DitherTileLayer extends L.Layer {
         };
     }
 
-    private async loadTile(
-        tiles: Tiles,
-        coords: L.Coords,
-        abort: AbortSignal,
-    ): Promise<MapTile | null> {
-        const dataWindow = dataTileWindow(coords, getDataZoom(this.params, coords.z));
-        const coverage = dataWindow && getProductCoverage(this.params, coords, TILE_SIZE);
-        if (!dataWindow || coverage === 'empty') {
+    // A map tile is drawn where its model has data and once every pattern's tile has loaded.
+    private drawableTile(caches: PatternCaches, coords: L.Coords): PatternTile | null {
+        const coverage = this.coverageAt(coords);
+        const primary = caches.primary.cache.getData(coords);
+        const secondary = caches.secondary?.cache.getData(coords);
+        if (coverage === 'empty' || !primary?.valid || (caches.secondary && !secondary?.valid)) {
             return null;
         }
-
-        let token: DataTileToken;
-        try {
-            const { x, y, z } = dataWindow;
-            token = await tiles.dataTiles.get(
-                applyUrlTemplate(this.params.fullPath, { x, y, z }),
-                abort,
-            );
-        } catch (error) {
-            // An aborted tile isn't cached, so the delete callback, which forgets failed tiles,
-            // never runs for it.
-            if (abort.aborted || !(error instanceof DownloadError)) {
-                throw error;
-            }
-            tiles.failed.add(L.getCoordsKey(coords));
-            return null;
-        }
-
-        // A load aborted after its data tile arrived still returns the tile: the tile cache hands
-        // it to the delete callback, which releases it.
-        const dataTile = token.value;
-        if (!dataTile) {
-            this.release(tiles, token);
-            return null;
-        }
-
-        const { decoded, packed } = dataTile;
         return {
-            pattern: {
-                pixels: packed.pixels,
-                width: decoded.width,
-                height: decoded.height,
-                primaryRange: packed.primaryRange,
-                secondaryRange: packed.secondaryRange,
-                vector: this.source.valueSource === 'vectorSize',
-                subX: dataWindow.subX,
-                subY: dataWindow.subY,
-                subW: dataWindow.subSize,
-                subH: dataWindow.subSize,
-                coverage: coverage === 'full' ? null : coverage,
-            },
-            decoded,
-            dataX: dataWindow.x,
-            dataY: dataWindow.y,
-            dataZ: dataWindow.z,
-            dataTile: token,
+            primary: primary.tex.texture,
+            secondary: secondary?.valid ? secondary.tex.texture : null,
+            coverage: coverage === 'full' ? null : coverage,
         };
     }
 
-    // A removed layer's data tiles went with their cache, so there's nothing left to hand back.
-    private release(tiles: Tiles, token: DataTileToken): void {
-        if (this.tiles === tiles) {
-            tiles.dataTiles.free(token);
-        }
+    private coverageAt(coords: L.Coords): TileCoverage {
+        return getProductCoverage(this.params.primary, coords, TILE_SIZE);
     }
+}
 
-    private findLoadedTileAtLatLon(mercX: number, mercY: number, mapZoom: number): MapTile | null {
-        const mapTiles = this.tiles?.mapTiles;
-        if (!mapTiles) {
-            return null;
-        }
-        const tileAt = (z: number) =>
-            mapTiles.getData({ ...getTileCoordsAtZoom(mercX, mercY, z), z });
+// The interpolator returns R, G and B, or null, NaN or -1 when it has no value.
+function isRGB(values: InterpolatorPossibleReturns): values is RGBNumValues {
+    return Array.isArray(values);
+}
 
-        const requestedZoom = tileZoom(mapZoom);
-        for (let z = requestedZoom; z <= requestedZoom + 2; z++) {
-            const tile = tileAt(z);
-            if (tile) {
-                return tile;
-            }
-        }
-        for (let z = requestedZoom - 1; z >= 0; z--) {
-            const tile = tileAt(z);
-            if (tile) {
-                return tile;
-            }
-        }
-        return null;
-    }
+function cacheList({ primary, secondary }: PatternCaches): PassthroughCache[] {
+    return secondary ? [primary, secondary] : [primary];
 }
 
 // The zoom of the map tiles loaded at a map zoom: the one whose tiles come closest to their size on
@@ -423,87 +305,6 @@ function tileZoom(mapZoom: number): number {
 // The integers from `first` to `last`, both included.
 function range(first: number, last: number): number[] {
     return Array.from({ length: Math.max(0, last - first + 1) }, (_, i) => first + i);
-}
-
-// Throws for transient failures (network errors, server errors) that persist through the
-// retries, and resolves to null when Windy has no such tile.
-async function fetchDataTile(
-    url: string,
-    params: FullRenderParameters,
-    source: DitherSource,
-    abort: AbortSignal,
-): Promise<DataTile | null> {
-    const blob = await downloadTile(url, abort);
-    if (!blob) {
-        return null;
-    }
-
-    abort.throwIfAborted();
-    const imageBitmapWithHeader = await createImageBitmap(blob);
-    const { image, header } = await extractTileHeader(imageBitmapWithHeader);
-    imageBitmapWithHeader.close();
-    const rgba = imageBitmapToUint8Array(image);
-    const { width, height } = image;
-    image.close();
-
-    abort.throwIfAborted();
-    const decoded = decodeTile(rgba, width, height, header, params, source.noData);
-    const { primary, secondary } = packedChannels(decoded, source.valueSource, source.kind);
-    return { decoded, packed: packTile(primary, secondary, decoded.valid) };
-}
-
-async function downloadTile(url: string, abort: AbortSignal): Promise<Blob | null> {
-    let result = await tryDownload(url, abort);
-    for (const delay of RETRY_DELAYS_MS) {
-        if (result !== 'failed') {
-            return result;
-        }
-        await new Promise(resolve => setTimeout(resolve, delay));
-        abort.throwIfAborted();
-        result = await tryDownload(url, abort);
-    }
-    if (result === 'failed') {
-        throw new DownloadError(`Downloading ${url} failed`);
-    }
-    return result;
-}
-
-// A missing tile is answered with a client error (404), which no retry changes. Network and server
-// errors may pass. The tile server's auth parameters are added here and not kept in `url`, which is
-// the data tile cache key, because they may change during the session (for example on login).
-async function tryDownload(url: string, abort: AbortSignal): Promise<Blob | null | 'failed'> {
-    try {
-        const response = await fetch(addTileAuthParams(url), { signal: abort });
-        if (response.ok) {
-            return await response.blob();
-        }
-        return response.status >= 500 ? 'failed' : null;
-    } catch (error) {
-        if (abort.aborted) {
-            throw error;
-        }
-        return 'failed';
-    }
-}
-
-function sampleMapTile(
-    tile: MapTile,
-    mercX: number,
-    mercY: number,
-    source: DitherSource,
-): PickerSample {
-    const x = samplePosition(mercX, tile.dataX, tile.dataZ);
-    const y = samplePosition(mercY, tile.dataY, tile.dataZ);
-    const { decoded } = tile;
-    const r = sampleBilinear(decoded, decoded.r, x, y);
-    const g = sampleBilinear(decoded, decoded.g, x, y);
-    const b = sampleBilinear(decoded, decoded.b, x, y);
-    const valueChannels = { R: [r], B: [b], vectorSize: [r, g] }[source.valueSource];
-    const required = source.kind === 'cloudRain' ? [...valueChannels, g] : valueChannels;
-    if (required.includes(null)) {
-        return 'noData';
-    }
-    return [r ?? Number.NaN, g ?? Number.NaN, b ?? Number.NaN];
 }
 
 function getMercatorCoords(lat: number, lon: number): { mercX: number; mercY: number } {
@@ -520,14 +321,6 @@ function getLatLonFromMercator(mercX: number, mercY: number): LatLon {
     const lon = wrappedMercX * 360 - 180;
     const latRad = Math.atan(Math.sinh(Math.PI * (1 - 2 * mercY)));
     return { lat: (latRad * 180) / Math.PI, lon };
-}
-
-function getTileCoordsAtZoom(mercX: number, mercY: number, zoom: number): { x: number; y: number } {
-    const n = Math.pow(2, zoom);
-    return {
-        x: Math.floor(mercX * n),
-        y: Math.max(0, Math.min(n - 1, Math.floor(mercY * n))),
-    };
 }
 
 function pointIsInProductBounds(params: FullRenderParameters, latLon: LatLon): boolean {

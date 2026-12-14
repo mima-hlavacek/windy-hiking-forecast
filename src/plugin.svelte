@@ -61,7 +61,7 @@
 <script lang="ts">
     import bcast from '@windy/broadcast';
     import { getDirFunction } from '@windy/format';
-    import { getLatLonInterpolator } from '@windy/interpolator';
+    import { getLatLonInterpolatorSync } from '@windy/interpolator';
     import layers from '@windy/layers';
     import { map } from '@windy/map';
     import metrics from '@windy/metrics';
@@ -86,6 +86,7 @@
     import DitherLegend from './DitherLegend.svelte';
     import DitherTileLayer from './DitherTileLayer';
     import { sameSource } from './layerSource';
+    import { patternRanges, rangesKey } from './passthrough';
     import { createPickerRows } from './pickerRows';
     import config from './pluginConfig';
     import {
@@ -108,7 +109,7 @@
         RGBNumValues,
     } from '@windy/d.ts.files/interpolatorTypes.d';
     import type { FullRenderParameters, LatLon, WeatherParameters } from '@windy/interfaces.d';
-    import type { CatalogueEntry, OverlayId } from './catalogue';
+    import type { CatalogueEntry, OverlayId, PatternRenderParams } from './catalogue';
     import type { LayerSource, ProductId } from './layerSource';
     import type { PickerRow } from './pickerRows';
     import type { PatternOverride, SourceOverride, StoredSettings } from './settings';
@@ -130,8 +131,8 @@
         syncId: number; // the latest sync that asked for this layer
     }
 
-    // The interpolator and the pattern layer's tile cache answer from tiles loaded for the view, so
-    // a point outside it may never get a value.
+    // The interpolator answers from tiles loaded for the view, so a point outside it may never get a
+    // value.
     const PICKER_TIMEOUT_MS = 3000;
 
     const DRAG_UPDATE_INTERVAL_MS = 100;
@@ -275,11 +276,17 @@
         }
     }
 
-    // Repaints with new thresholds or colours; the tiles stay as they are.
+    // Repaints with new thresholds or colours. A layer whose tiles don't fit the new thresholds'
+    // value ranges keeps its pattern until a layer that fits replaces it.
     function applySets(next: DitherSets) {
         sets = next;
-        patternLayer?.setSets(next);
-        pendingSwap?.layer.setSets(next);
+        const shown = [patternLayer, pendingSwap?.layer].filter(
+            (layer): layer is DitherTileLayer => layer !== undefined && layer !== null,
+        );
+        shown.filter(layer => layer.fits(next)).forEach(layer => layer.setSets(next));
+        if (shown.some(layer => !layer.fits(next))) {
+            void syncPatternLayer(getCurrentWeatherParams());
+        }
     }
 
     // Windy's keyboard shortcuts also fire while a plugin control has the focus, and take over the
@@ -365,7 +372,7 @@
             }
             notice = null;
 
-            const renderKey = `${current.overlay}|${params.fullPath}`;
+            const renderKey = patternRenderKey(current, params);
             await replacePatternLayer(renderKey, params, current, syncId);
             if (isMounted && patternLayer?.renderKey === renderKey) {
                 refreshOpenPicker();
@@ -378,11 +385,18 @@
         }
     }
 
+    // Layers with the same key draw the same tiles.
+    function patternRenderKey(current: CatalogueEntry, params: PatternRenderParams): string {
+        const paths = [params.primary.fullPath, params.secondary?.fullPath ?? ''];
+        const ranges = sets ? rangesKey(patternRanges(sets)) : '';
+        return [current.overlay, ...paths, ranges].join('|');
+    }
+
     // The next layer loads hidden and replaces the visible one once its tiles are drawn, so the
-    // pattern doesn't flash while the forecast time or model changes.
+    // pattern doesn't flash while the forecast time, the model or the value ranges change.
     async function replacePatternLayer(
         renderKey: string,
-        params: FullRenderParameters,
+        params: PatternRenderParams,
         source: CatalogueEntry,
         syncId: number,
     ): Promise<void> {
@@ -401,7 +415,7 @@
         cancelPendingPatternSwap();
 
         const swap: PatternSwap = {
-            layer: new DitherTileLayer(renderKey, params, source, sets),
+            layer: new DitherTileLayer(renderKey, params, source.noData, sets),
             abort: new AbortController(),
             syncId,
         };
@@ -418,9 +432,8 @@
             cancelPendingPatternSwap();
             return;
         }
-        // A pending layer is only not ready when every tile in view failed to download even after
-        // the layer's retries. Keeping the visible layer would show another time or model
-        // unannounced.
+        // A pending layer is only not ready when every tile in view failed to download. Keeping the
+        // visible layer would show another time or model unannounced.
         if (!ready) {
             console.error('Second Layer Overlay: no tile in view could be downloaded');
             showLoadFailure();
@@ -614,18 +627,11 @@
 
     async function sampleDithered(
         overlay: OverlayId,
-        { lat, lon }: LatLon,
+        latLon: LatLon,
         abort: AbortController,
     ): Promise<string> {
-        const layer = patternLayer;
-        if (!layer) {
-            return '-';
-        }
-        const zoom = map.getZoom();
-        const sample =
-            layer.sampleAt(lat, lon, zoom) ??
-            (await layer.awaitSampleAt(lat, lon, zoom, abort.signal));
-        return sample && sample !== 'noData' ? pickerText(overlay, sample) : '-';
+        const values = await patternLayer?.sampleAt(latLon, abort);
+        return values ? pickerText(overlay, values) : '-';
     }
 
     async function sampleWind(
@@ -661,14 +667,15 @@
         abort: AbortController,
         params?: FullRenderParameters,
     ): Promise<InterpolatorPossibleReturns> {
-        const interpolator = await ensureInterpolator();
+        const interpolator = ensureInterpolator();
         return interpolator ? interpolator(latLon, abort, params) : null;
     }
 
-    async function ensureInterpolator(): Promise<CoordsInterpolationFun | null> {
+    // The open renderer's interpolator, which throws while its renderer isn't initialized yet.
+    function ensureInterpolator(): CoordsInterpolationFun | null {
         if (!cachedInterpolator) {
             try {
-                cachedInterpolator = (await getLatLonInterpolator()) ?? null;
+                cachedInterpolator = getLatLonInterpolatorSync();
             } catch {
                 cachedInterpolator = null;
             }

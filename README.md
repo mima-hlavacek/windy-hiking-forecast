@@ -7,13 +7,25 @@ example, the default shows clouds and rain as white and black patterns over the 
 Windy's overlay menu still controls the base overlay. The plugin's selector controls the dithered
 layer.
 
+## How the pattern is drawn
+
+The plugin doesn't decode Windy's data tiles itself. For each map tile in view, Windy's own tile
+preprocessor (`makeTileLayerCache` with the `PASSTHROUGH` shader define) decodes the dithered layer
+the way Windy draws it, and writes its value in 8 bits, scaled over the span of the pattern's
+thresholds. The plugin's shader picks each pixel's threshold from that value and draws the matching
+dither cells. Clouds with rain takes the rain from Windy's rain layer, which Windy also labels as
+3-hour precipitation and whose values match the clouds layer's rain. The picker reads values with
+Windy's tile interpolator from the same data tiles.
+
 ## Panel
 
 - **Dithered layer:** offers every Windy layer that has one value per pixel, in the order of
-  Windy's overlay menu. Examples are temperature, wind, waves, pressure and air quality. It also
-  offers the categorical layers UV index, fog and air quality index, and clouds with rain. The
-  list is built at runtime from Windy's own layer definitions. Layers drawn by other renderers
-  aren't offered, for example accumulations, radar, satellite, turbulence and sea temperature.
+  Windy's overlay menu. Examples are temperature, wind, waves, pressure, air quality and fuel
+  moisture. It also offers clouds with rain, categorical layers such as UV index, fog and drought
+  intensity, the daily layers Windy switches by day (extreme forecast index, soil moisture,
+  drought) and the analyses Windy shows without a timeline (sea temperature, floating seaweed).
+  The list is built at runtime from Windy's own layer definitions; [Layers not
+  offered](#layers-not-offered) lists the rest and why.
 - **Model and level** (the row under the selector): the padlock button ties the dithered layer to
   the base layer, which is the default. While it is locked, the model and level selects are
   disabled and show what the dithered layer follows: the base layer's level, and the model Windy
@@ -53,10 +65,32 @@ Edited thresholds then apply to every level of that layer.
 The pattern is hidden, and the panel shows "Not available for this time", when the dithered layer's
 model has no forecast step close enough to the selected time: further from it than half a step
 beyond the model's first or last step, and further than the base layer's own nearest step. Models
-run on different cycles, and regional models end after about two days. When none of the dithered
-layer's tiles in view can be loaded (for example offline), the pattern is hidden and the panel
-shows "Could not load this layer". Moving the map, the browser going back online, or a change of
-time, model or layer tries again. Single tiles that fail to load stay empty until the map moves.
+run on different cycles, and regional models end after about two days. Daily layers show the UTC
+day containing the selected time, as Windy's day switcher does, and sea temperature and floating
+seaweed show their latest analysis at any time. When none of the dithered layer's tiles in view
+can be loaded (for example offline), the pattern is hidden and the panel shows "Could not load
+this layer". Moving the map, the browser going back online, or a change of time, model or layer
+tries again. Windy keeps a failed tile for about 10 seconds, so trying again sooner fails again.
+Single tiles that fail to load stay empty while they are in view.
+
+## Layers not offered
+
+Of the layers in Windy's menu (client 52.0.0), the plugin leaves out:
+
+- **Needing an accumulation period:** Rain accumulation, New snow, Wind accumulation. Their tiles
+  depend on the period Windy's accumulation control sets, and the plugin has no such control.
+- **Needing an altitude range:** Clear air turbulence, Icing. Their tiles depend on the altitude
+  range Windy's levels-range control sets, and the plugin has no such control.
+- **Categories not found:** Air quality index, Fire spread. Not all their categories are found
+  where Windy's unit conversion starts naming them (see Panel); Windy labels the air quality index
+  from fixed breakpoints in its picker instead.
+- **Excluded in `catalogue.ts`:** Precipitation type, whose categories are in the green channel,
+  which Windy's tile preprocessor doesn't pass through. Thermals, whose green channel holds a
+  cloud type Windy draws as hatching, and the meaning of whose red channel is unverified.
+- **Drawn without Windy's data tiles:** Weather radar and Satellite (Windy's radar-plus plugin,
+  from other servers), Flight dangers (several layers combined by a renderer of its own).
+- **Without values of their own:** Weather warnings, Avalanche danger, City heatmaps, Outdoor map,
+  Hurricane tracker (whose map is the Wind layer), Flight tracker.
 
 ## Units
 
@@ -105,8 +139,10 @@ Checks:
 - `npx eslint src` lints the sources
 
 Besides the plugin API, the plugin uses Windy modules typed in `@windycom/plugin-devtools` (layer
-definitions, render parameters, tile decoding, tile auth parameters), so check it again after Windy
-updates.
+definitions, render parameters, `makeTileLayerCache` and the tile preprocessor's passthrough mode,
+the tile interpolator), so check it again after Windy updates. Where the devtools' typings lag
+behind the client, `declarations/windyModules.d.ts` and `declarations/layerOrder.d.ts` declare the
+modules as the client exports them.
 
 ## Publishing
 

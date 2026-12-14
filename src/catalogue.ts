@@ -9,6 +9,7 @@ import { levelsData, overlays as menuOrder } from '@windy/rootScope';
 import { t } from '@windy/trans';
 import { categoryBounds } from './categoryBounds';
 import { effectiveLevel, forecastTime, modelOptions } from './layerSource';
+import { noDataRuleOf } from './passthrough';
 import {
     DEFAULT_COLOR,
     categoryThresholds,
@@ -16,10 +17,10 @@ import {
     legendThresholds,
     metricIsInvertible,
 } from './thresholds';
-import { noDataRuleOf, valueSourceOf } from './tileDecoding';
 import type { Calendar } from '@windy/Calendar';
 import type { Layer, Layers } from '@windy/Layer';
 import type { Metric } from '@windy/Metric';
+import type { Renderers } from '@windy/Renderer';
 import type { Product } from '@windy/Product';
 import type { MetricIdent } from '@windy/d.ts.files/Metric.d';
 import type { DiscreteLegend, Legend } from '@windy/d.ts.files/legends.d';
@@ -27,8 +28,8 @@ import type { FullRenderParameters, WeatherParameters } from '@windy/interfaces.
 import type { ColorGradient, LoadedTranslations } from '@windy/types';
 import type { SearchRange } from './categoryBounds';
 import type { LayerSource, LevelId, ProductId, ValueTime } from './layerSource';
+import type { NoDataRule } from './passthrough';
 import type { DitherKind, DitherSets, PatternId, PatternSet } from './thresholds';
-import type { NoDataRule, ValueSource } from './tileDecoding';
 
 export type OverlayId = keyof typeof overlays;
 
@@ -49,14 +50,20 @@ export interface CatalogueEntry {
     layer: Layers; // the overlay's single tileLayer layer
     name: string; // overlay.getName()
     kind: DitherKind;
-    valueSource: ValueSource;
     noData: NoDataRule;
     primary: PatternSource;
     secondary: PatternSource | null; // cloudRain's rain
+    secondaryLayer: Layers | null; // the layer the secondary pattern is drawn from
     defaults: DitherSets;
     providers: ReadonlyArray<ProductId>; // the models that offer the overlay
     hasLevels: boolean; // whether Windy offers the overlay above the surface
     valueTime: ValueTime;
+}
+
+// The render params of the layers an entry's patterns are drawn from.
+export interface PatternRenderParams {
+    primary: FullRenderParameters;
+    secondary: FullRenderParameters | null;
 }
 
 // One pattern of the selected overlay, with what it shows and how it is drawn.
@@ -66,7 +73,10 @@ export interface Pattern {
     set: PatternSet;
 }
 
-type Patterns = Pick<CatalogueEntry, 'kind' | 'primary' | 'secondary' | 'defaults'>;
+type Patterns = Pick<
+    CatalogueEntry,
+    'kind' | 'primary' | 'secondary' | 'secondaryLayer' | 'defaults'
+>;
 
 type AnyOverlay = (typeof overlays)[OverlayId];
 
@@ -82,10 +92,35 @@ const EXCLUDED_OVERLAYS: ReadonlyArray<OverlayId> = ['ccl', 'ptype'];
 // its rain; its cloud cover, from the same step, then shows up to one step after the selected time.
 const PERIOD_END_OVERLAYS: ReadonlyArray<OverlayId> = ['rain', 'clouds', 'gust', 'thunder'];
 
+// Renderers that draw Windy's standard data tiles from the selected time alone, with what a step's
+// value describes in their layers. The accumulations and levels-range renderers draw such tiles
+// too, but their tiles also depend on an accumulation period or an altitude range, which the plugin
+// doesn't offer.
+const TILE_RENDERER_VALUE_TIMES = {
+    tileLayer: 'instant',
+    fireDanger: 'instant',
+    daySwitcher: 'periodStart',
+    noUserControl: 'timeless',
+} as const satisfies Partial<Record<Renderers, ValueTime>>;
+
+type TileRenderer = keyof typeof TILE_RENDERER_VALUE_TIMES;
+
+// An overlay's layer that holds its values, and the renderer Windy draws it with.
+interface DataLayer {
+    layer: Layers;
+    renderer: TileRenderer;
+}
+
 const CLOUD_RAIN_OVERLAY: OverlayId = 'clouds';
 
-// The clouds overlay's tiles hold cloud cover in R and rain in G. The overlay names only the rain
-// (as its `overlayMetric`), so the channels are listed here.
+// The clouds overlay's tiles hold cloud cover in R and rain in G, but Windy's tile preprocessor
+// passes only one value per layer through. The rain is therefore drawn from the rain overlay's
+// tiles (rain in R, log-scaled), which Windy also labels as 3-hour precipitation, whose values
+// match the clouds tiles' rain, and which the same models offer.
+const CLOUD_RAIN_SECONDARY_OVERLAY: OverlayId = 'rain';
+
+// The clouds overlay names only the rain (as its `overlayMetric`), so the patterns' metrics are
+// listed here.
 const CLOUD_RAIN_CHANNELS: Record<PatternId, { label: string; metric: MetricIdent }> = {
     primary: { label: 'Clouds', metric: 'clouds' },
     secondary: { label: 'Rain', metric: 'rain' },
@@ -166,7 +201,7 @@ export async function resolveRenderParams(
     base: WeatherParameters,
     source: LayerSource,
     timestamp: number,
-): Promise<FullRenderParameters | null> {
+): Promise<PatternRenderParams | null> {
     const [calendar, baseCalendar] = await Promise.all([
         calendarOf(source.product),
         calendarOf(base.product),
@@ -181,16 +216,17 @@ export async function resolveRenderParams(
     }
     // The weather parameters name the dithered overlay, model and level, which select the data
     // its tiles are loaded from.
-    return createFullRenderingParams(
-        entry.layer,
-        {
-            ...toWeatherParams(base),
-            overlay: entry.overlay,
-            product: source.product,
-            level: source.level,
-        },
-        time,
-    );
+    const weather = { ...toWeatherParams(base), product: source.product, level: source.level };
+    const [primary, secondary] = await Promise.all([
+        createFullRenderingParams(entry.layer, { ...weather, overlay: entry.overlay }, time),
+        entry.secondaryLayer &&
+            createFullRenderingParams(
+                entry.secondaryLayer,
+                { ...weather, overlay: CLOUD_RAIN_SECONDARY_OVERLAY },
+                time,
+            ),
+    ]);
+    return { primary, secondary };
 }
 
 // The models offered for the entry, like Windy's model switch: those visible in the current view
@@ -228,10 +264,11 @@ export function sourceSuffix(source: LayerSource, base: LayerSource): string {
 
 function catalogueEntry(id: OverlayId): CatalogueEntry | null {
     const overlay = overlays[id];
-    const layer = singleTileLayer(overlay.layers ?? []);
-    if (!isRealEntry(id, overlay) || EXCLUDED_OVERLAYS.includes(id) || !layer) {
+    const dataLayer = singleTileLayer(overlay.layers ?? []);
+    if (!isRealEntry(id, overlay) || EXCLUDED_OVERLAYS.includes(id) || !dataLayer) {
         return null;
     }
+    const { layer, renderer } = dataLayer;
     const patterns = overlayPatterns(id, overlay);
     if (!patterns) {
         return null;
@@ -241,12 +278,13 @@ function catalogueEntry(id: OverlayId): CatalogueEntry | null {
         overlay: id,
         layer,
         name: overlay.getName(),
-        valueSource: valueSourceOf(defines),
         noData: noDataRuleOf(defines),
         ...patterns,
         providers: overlay2product[id] ?? [],
         hasLevels: overlay.hasMoreLevels ?? false,
-        valueTime: PERIOD_END_OVERLAYS.includes(id) ? 'periodEnd' : 'instant',
+        valueTime: PERIOD_END_OVERLAYS.includes(id)
+            ? 'periodEnd'
+            : TILE_RENDERER_VALUE_TIMES[renderer],
     };
 }
 
@@ -255,16 +293,23 @@ function isRealEntry(id: OverlayId, overlay: AnyOverlay): boolean {
     return overlay.ident === id;
 }
 
-// The overlay's data layer, if it is drawn by Windy's standard tile renderer and every other
-// layer only adds particles. A layer missing from Windy's definitions is neither, so it leaves the
-// overlay out instead of breaking the whole catalogue.
-function singleTileLayer(layerIds: ReadonlyArray<Layers>): Layers | null {
+// The overlay's data layer, if it is drawn by one of the renderers in TILE_RENDERER_VALUE_TIMES
+// and every other layer only adds particles. A layer missing from Windy's definitions is neither,
+// so it leaves the overlay out instead of breaking the whole catalogue.
+function singleTileLayer(layerIds: ReadonlyArray<Layers>): DataLayer | null {
     const rendererOf = (id: Layers) => (layers[id] as Layer | undefined)?.renderer;
-    const tileLayers = layerIds.filter(id => rendererOf(id) === 'tileLayer');
+    const dataLayers = layerIds.flatMap(layer => {
+        const renderer = rendererOf(layer);
+        return renderer && isTileRenderer(renderer) ? [{ layer, renderer }] : [];
+    });
     const othersAreParticles = layerIds.every(
-        id => rendererOf(id) === 'tileLayer' || rendererOf(id) === 'particles',
+        id => rendererOf(id) === 'particles' || dataLayers.some(({ layer }) => layer === id),
     );
-    return tileLayers.length === 1 && othersAreParticles ? tileLayers[0] : null;
+    return dataLayers.length === 1 && othersAreParticles ? dataLayers[0] : null;
+}
+
+function isTileRenderer(renderer: Renderers): renderer is TileRenderer {
+    return Object.hasOwn(TILE_RENDERER_VALUE_TIMES, renderer);
 }
 
 function overlayPatterns(id: OverlayId, overlay: AnyOverlay): Patterns | null {
@@ -286,13 +331,20 @@ function cloudRainPatterns(): Patterns | null {
     const { primary, secondary } = CLOUD_RAIN_CHANNELS;
     const primaryMetric = metrics[primary.metric];
     const secondaryMetric = metrics[secondary.metric];
-    if (!metricIsInvertible(primaryMetric) || !metricIsInvertible(secondaryMetric)) {
+    const secondaryLayer =
+        singleTileLayer(overlays[CLOUD_RAIN_SECONDARY_OVERLAY].layers ?? [])?.layer ?? null;
+    if (
+        !secondaryLayer ||
+        !metricIsInvertible(primaryMetric) ||
+        !metricIsInvertible(secondaryMetric)
+    ) {
         return null;
     }
     return {
         kind: 'cloudRain',
         primary: { label: primary.label, metric: primaryMetric },
         secondary: { label: secondary.label, metric: secondaryMetric },
+        secondaryLayer,
         defaults: cloudRainSets(),
     };
 }
@@ -324,6 +376,7 @@ function categoricalPatterns(
         kind: 'categorical',
         primary: { label: overlay.getName(), categories },
         secondary: null,
+        secondaryLayer: null,
         defaults: { kind: 'categorical', primary: { thresholds, color: DEFAULT_COLOR } },
     };
 }
@@ -338,6 +391,7 @@ function scalarPatterns(label: string, metric: Metric, legend: Legend): Patterns
         kind: 'scalar',
         primary: { label, metric },
         secondary: null,
+        secondaryLayer: null,
         defaults: { kind: 'scalar', primary: { thresholds, color: DEFAULT_COLOR } },
     };
 }

@@ -10,25 +10,37 @@ export interface LayerSource {
 }
 
 // What time a forecast step's value describes: the moment of the step (temperature, cloud cover),
-// or the period that ends at the step (rain totals, maximum gusts).
-export type ValueTime = 'instant' | 'periodEnd';
+// the period that ends at the step (rain totals, maximum gusts), the period that starts at it (the
+// daily layers Windy switches by day, whose steps are at 00:00 UTC), or no particular time (the
+// analyses Windy shows without a time control).
+export type ValueTime = 'instant' | 'periodEnd' | 'periodStart' | 'timeless';
 
 // The time to draw a product with the forecast steps `steps` (ascending) at, for the selected
 // `timestamp`; null when the product has no forecast for it. Over a forecast base (`baseSteps`), the
 // dithered layer shows the step Windy shows for `timestamp`, as the base does. Radar and satellite
 // (null `baseSteps`) show the moment `timestamp`, so a layer of periods shows the period containing
 // it: the one ending at the first step at or after `timestamp`, rather than at the nearest step,
-// which may end before `timestamp`.
+// which may end before `timestamp`. A layer of periods starting at its steps shows the period
+// containing `timestamp` over any base, as Windy's day switcher shows a day.
 export function forecastTime(
     steps: ReadonlyArray<number>,
     timestamp: number,
     baseSteps: ReadonlyArray<number> | null,
     valueTime: ValueTime,
 ): number | null {
-    if (baseSteps === null && valueTime === 'periodEnd') {
-        return stepEndingPeriodAt(steps, timestamp);
+    switch (valueTime) {
+        case 'timeless':
+            return steps.at(-1) ?? null;
+        case 'periodStart':
+            return stepStartingPeriodAt(steps, timestamp);
+        case 'periodEnd':
+            if (baseSteps === null) {
+                return stepEndingPeriodAt(steps, timestamp);
+            }
+            return coversTime(steps, timestamp, baseSteps) ? timestamp : null;
+        case 'instant':
+            return coversTime(steps, timestamp, baseSteps) ? timestamp : null;
     }
-    return coversTime(steps, timestamp, baseSteps) ? timestamp : null;
 }
 
 // Whether a product with the forecast steps `steps` (ascending) can be shown at `timestamp`. Windy
@@ -101,6 +113,19 @@ function stepEndingPeriodAt(steps: ReadonlyArray<number>, timestamp: number): nu
     const step = steps[index];
     const interval = index > 0 ? step - steps[index - 1] : (steps[1] ?? step) - step;
     return timestamp === step || timestamp > step - interval ? step : null;
+}
+
+// The last step at or before `timestamp`, if the period it starts contains `timestamp`. A period is
+// taken to last one step interval (the preceding one for the last step); a lone step's never ends.
+function stepStartingPeriodAt(steps: ReadonlyArray<number>, timestamp: number): number | null {
+    const index = steps.filter(candidate => candidate <= timestamp).length - 1;
+    if (index === -1) {
+        return null;
+    }
+    const step = steps[index];
+    const interval =
+        index < steps.length - 1 ? steps[index + 1] - step : step - (steps[index - 1] ?? -Infinity);
+    return timestamp < step + interval ? step : null;
 }
 
 function distanceToNearest(steps: ReadonlyArray<number>, timestamp: number): number {

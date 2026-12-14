@@ -1,26 +1,22 @@
 import { BAYER_8X8, ditherCellSize } from './bayer';
+import { MAX_LEVEL } from './passthrough';
 import { MAX_THRESHOLDS, sortedUniqueByFrom } from './thresholds';
-import { MAX_CODE, MIN_VALID_WEIGHT } from './tileDecoding';
+import type { PatternRanges } from './passthrough';
 import type { DitherSets, PatternSet } from './thresholds';
-import type { PackedRange } from './tileDecoding';
 
+// One map tile: the passthrough textures of the patterns' layers (see passthrough.ts), 256×256 each,
+// and where the model has data.
 export interface PatternTile {
-    pixels: Uint8Array; // PackedTile.pixels, width * height * 4
-    width: number;
-    height: number;
-    primaryRange: PackedRange;
-    secondaryRange: PackedRange;
-    // Primary and secondary are a vector's u and v, and the value is the vector's length.
-    vector: boolean;
-    // This map tile's square in data-sample coordinates (0…256).
-    subX: number;
-    subY: number;
-    subW: number;
-    subH: number;
+    primary: WebGLTexture;
+    secondary: WebGLTexture | null;
     coverage: Uint8Array | null; // 256×256, 255 inside the product's bounds; null = fully covered
 }
 
 const TILE_SIZE = 256;
+
+// Each texel of a passthrough texture either has data or not, so a pixel is drawn where at least
+// half of the interpolation weight has data: the pattern's edge runs halfway between texels.
+const MIN_DATA_WEIGHT = 0.5;
 
 const vertexSource = `
 attribute vec2 a_position;
@@ -32,20 +28,20 @@ void main() {
     gl_Position = u_matrix * vec4(u_bounds.xy + a_position * u_bounds.zw, 0.0, 1.0);
 }`;
 
-// The tests can't run GLSL, so densityAt (thresholds.ts) and unpackValue and sampleBilinear
-// (tileDecoding.ts) are this shader's tested specification: keep them in step with it.
+// The tests can't run GLSL, so densityAt (thresholds.ts) and valueAtLevel (passthrough.ts) are this
+// shader's tested specification: keep them in step with it.
 const fragmentSource = `
 precision highp float;
 #define MAX_THRESHOLDS ${MAX_THRESHOLDS}
-uniform sampler2D u_data;
+#define TILE_SIZE ${glslFloat(TILE_SIZE)}
+uniform sampler2D u_primaryData;
+uniform sampler2D u_secondaryData;
 uniform sampler2D u_coverage;
 uniform sampler2D u_bayer;
-uniform vec4 u_subrect;
-uniform vec2 u_textureSize;
 uniform vec2 u_primaryRange;
 uniform vec2 u_secondaryRange;
 uniform bool u_hasCoverage;
-uniform bool u_vector;
+uniform bool u_hasSecondary;
 uniform float u_opacity;
 uniform float u_cellSize;
 uniform float u_primaryFrom[MAX_THRESHOLDS];
@@ -58,16 +54,19 @@ uniform int u_secondaryCount;
 uniform vec3 u_secondaryColor;
 varying vec2 v_tile;
 
-// (weight, weight * primary, weight * secondary) of one texel, or zero when it has no data.
+// (weight, weight * primary, weight * secondary) of one texel, or zero when a layer has no data
+// there. A passthrough texel holds the value's level (0…1) in red and 1 in alpha where it has data.
 vec3 weightedTap(vec2 texel, float weight) {
-    vec4 bytes = floor(texture2D(u_data, (texel + 0.5) / u_textureSize) * 255.0 + 0.5);
-    vec2 codes = bytes.rb * 256.0 + bytes.ga;
-    if (codes.x < 0.5) {
+    vec2 uv = (texel + 0.5) / TILE_SIZE;
+    vec4 primary = texture2D(u_primaryData, uv);
+    vec4 secondary = u_hasSecondary ? texture2D(u_secondaryData, uv) : vec4(0.0, 0.0, 0.0, 1.0);
+    if (primary.a < 0.5 || secondary.a < 0.5) {
         return vec3(0.0);
     }
-    vec2 mins = vec2(u_primaryRange.x, u_secondaryRange.x);
-    vec2 spans = vec2(u_primaryRange.y, u_secondaryRange.y) - mins;
-    return weight * vec3(1.0, mins + (codes - 1.0) / ${glslFloat(MAX_CODE - 1)} * spans);
+    vec2 levels = floor(vec2(primary.r, secondary.r) * ${glslFloat(MAX_LEVEL)} + 0.5);
+    vec2 bottoms = vec2(u_primaryRange.x, u_secondaryRange.x);
+    vec2 spans = vec2(u_primaryRange.y, u_secondaryRange.y) - bottoms;
+    return weight * vec3(1.0, bottoms + levels / ${glslFloat(MAX_LEVEL)} * spans);
 }
 
 // Thresholds are sorted ascending, so the last one below the value wins.
@@ -89,24 +88,23 @@ void main() {
         discard;
     }
 
-    vec2 position = u_subrect.xy + clamp(v_tile, 0.0, 1.0) * u_subrect.zw;
+    // Texel i holds the value at the tile fraction (i + 0.5) / TILE_SIZE.
+    vec2 position = clamp(v_tile * TILE_SIZE - 0.5, 0.0, TILE_SIZE - 1.0);
     vec2 base = floor(position);
-    vec2 next = min(base + 1.0, u_textureSize - 1.0);
+    vec2 next = min(base + 1.0, TILE_SIZE - 1.0);
     vec2 w = position - base;
     vec3 sum = weightedTap(base, (1.0 - w.x) * (1.0 - w.y))
         + weightedTap(vec2(next.x, base.y), w.x * (1.0 - w.y))
         + weightedTap(vec2(base.x, next.y), (1.0 - w.x) * w.y)
         + weightedTap(next, w.x * w.y);
-    // A pixel has data only where enough of the weight has data.
-    if (sum.x <= ${glslFloat(MIN_VALID_WEIGHT)}) {
+    if (sum.x < ${glslFloat(MIN_DATA_WEIGHT)}) {
         discard;
     }
     vec2 values = sum.yz / sum.x;
-    float value = u_vector ? length(values) : values.x;
     float secondary = densityAt(values.y, u_secondaryFrom, u_secondaryDensity, u_secondaryCount);
     // The patterns never share an area: interleaving both would hide too much of the base overlay.
     float primary = secondary > 0.0 ? 0.0 :
-        densityAt(value, u_primaryFrom, u_primaryDensity, u_primaryCount);
+        densityAt(values.x, u_primaryFrom, u_primaryDensity, u_primaryCount);
 
     // MapLibre sizes the framebuffer at devicePixelRatio, so its pixels are device pixels. Cells
     // taken from the screen rather than the tile also stay put as map tiles scale during zoom.
@@ -126,18 +124,23 @@ void main() {
 const UNIFORM_NAMES = [
     'u_matrix',
     'u_bounds',
-    'u_data',
+    'u_primaryData',
+    'u_secondaryData',
     'u_coverage',
     'u_bayer',
-    'u_subrect',
-    'u_textureSize',
     'u_primaryRange',
     'u_secondaryRange',
     'u_hasCoverage',
-    'u_vector',
+    'u_hasSecondary',
     'u_opacity',
     'u_cellSize',
 ] as const;
+
+// Texture units of the samplers.
+const PRIMARY_UNIT = 0;
+const COVERAGE_UNIT = 1;
+const BAYER_UNIT = 2;
+const SECONDARY_UNIT = 3;
 
 export class PatternShader {
     private readonly program: WebGLProgram;
@@ -147,12 +150,15 @@ export class PatternShader {
     private readonly secondaryLocations: PatternLocations;
     private readonly buffer: WebGLBuffer;
     private readonly bayerTexture: WebGLTexture;
-    // Keyed by PatternTile.pixels and PatternTile.coverage, which tiles share between map tiles.
-    private readonly textures = new Map<Uint8Array, WebGLTexture>();
+    // Keyed by PatternTile.coverage, which map tiles share while they're cached.
+    private readonly coverageTextures = new Map<Uint8Array, WebGLTexture>();
     private primary = patternUniforms(undefined);
     private secondary = patternUniforms(undefined);
 
-    constructor(private readonly gl: WebGLRenderingContext) {
+    constructor(
+        private readonly gl: WebGLRenderingContext,
+        private readonly ranges: PatternRanges,
+    ) {
         this.program = createProgram(gl);
         this.position = gl.getAttribLocation(this.program, 'a_position');
         this.uniforms = Object.fromEntries(
@@ -194,7 +200,7 @@ export class PatternShader {
         mapZoom: number,
     ): void {
         const gl = this.gl;
-        this.releaseTexturesExcept(tiles);
+        this.releaseCoverageTexturesExcept(tiles);
         if (opacity <= 0 || tiles.length === 0) {
             return;
         }
@@ -207,9 +213,12 @@ export class PatternShader {
         gl.uniformMatrix4fv(uniforms.u_matrix, false, matrix);
         gl.uniform1f(uniforms.u_opacity, opacity);
         gl.uniform1f(uniforms.u_cellSize, ditherCellSize());
-        gl.uniform1i(uniforms.u_data, 0);
-        gl.uniform1i(uniforms.u_coverage, 1);
-        gl.uniform1i(uniforms.u_bayer, 2);
+        gl.uniform1i(uniforms.u_primaryData, PRIMARY_UNIT);
+        gl.uniform1i(uniforms.u_secondaryData, SECONDARY_UNIT);
+        gl.uniform1i(uniforms.u_coverage, COVERAGE_UNIT);
+        gl.uniform1i(uniforms.u_bayer, BAYER_UNIT);
+        gl.uniform2f(uniforms.u_primaryRange, ...this.ranges.primary);
+        gl.uniform2f(uniforms.u_secondaryRange, ...this.ranges.secondary);
         setPatternUniforms(gl, this.primaryLocations, this.primary);
         setPatternUniforms(gl, this.secondaryLocations, this.secondary);
         gl.disable(gl.CULL_FACE);
@@ -217,33 +226,19 @@ export class PatternShader {
         gl.disable(gl.STENCIL_TEST);
         gl.enable(gl.BLEND);
         gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-        gl.activeTexture(gl.TEXTURE2);
-        gl.bindTexture(gl.TEXTURE_2D, this.bayerTexture);
+        bindTexture(gl, BAYER_UNIT, this.bayerTexture);
 
         for (const { coords, data } of tiles) {
-            gl.activeTexture(gl.TEXTURE0);
-            gl.bindTexture(
-                gl.TEXTURE_2D,
-                this.textureFor(data.pixels, data.width, data.height, gl.RGBA),
-            );
-            gl.activeTexture(gl.TEXTURE1);
-            // Unit 1 always needs a texture bound; the Bayer texture stands in when unused.
-            gl.bindTexture(
-                gl.TEXTURE_2D,
-                data.coverage
-                    ? this.textureFor(data.coverage, TILE_SIZE, TILE_SIZE, gl.LUMINANCE)
-                    : this.bayerTexture,
+            bindTexture(gl, PRIMARY_UNIT, data.primary);
+            // Every sampler's unit needs a texture bound; the Bayer texture stands in when unused.
+            bindTexture(gl, SECONDARY_UNIT, data.secondary ?? this.bayerTexture);
+            bindTexture(
+                gl,
+                COVERAGE_UNIT,
+                data.coverage ? this.coverageTexture(data.coverage) : this.bayerTexture,
             );
             gl.uniform1i(uniforms.u_hasCoverage, data.coverage ? 1 : 0);
-            gl.uniform1i(uniforms.u_vector, data.vector ? 1 : 0);
-            gl.uniform2f(uniforms.u_textureSize, data.width, data.height);
-            gl.uniform4f(uniforms.u_subrect, data.subX, data.subY, data.subW, data.subH);
-            gl.uniform2f(uniforms.u_primaryRange, data.primaryRange.min, data.primaryRange.max);
-            gl.uniform2f(
-                uniforms.u_secondaryRange,
-                data.secondaryRange.min,
-                data.secondaryRange.max,
-            );
+            gl.uniform1i(uniforms.u_hasSecondary, data.secondary ? 1 : 0);
             // The custom-layer matrix projects world pixels at the current map zoom.
             const scale = TILE_SIZE * Math.pow(2, mapZoom - coords.z);
             gl.uniform4f(uniforms.u_bounds, coords.x * scale, coords.y * scale, scale, scale);
@@ -255,42 +250,38 @@ export class PatternShader {
 
     destroy(): void {
         const gl = this.gl;
-        for (const texture of this.textures.values()) {
+        for (const texture of this.coverageTextures.values()) {
             gl.deleteTexture(texture);
         }
-        this.textures.clear();
+        this.coverageTextures.clear();
         gl.deleteTexture(this.bayerTexture);
         gl.deleteBuffer(this.buffer);
         gl.deleteProgram(this.program);
     }
 
-    private textureFor(
-        pixels: Uint8Array,
-        width: number,
-        height: number,
-        format: number,
-    ): WebGLTexture {
-        let texture = this.textures.get(pixels);
+    private coverageTexture(coverage: Uint8Array): WebGLTexture {
+        let texture = this.coverageTextures.get(coverage);
         if (!texture) {
-            texture = createTexture(this.gl, width, height, format, pixels);
-            this.textures.set(pixels, texture);
+            texture = createTexture(this.gl, TILE_SIZE, TILE_SIZE, this.gl.LUMINANCE, coverage);
+            this.coverageTextures.set(coverage, texture);
         }
         return texture;
     }
 
-    private releaseTexturesExcept(tiles: ReadonlyArray<{ data: PatternTile }>): void {
-        const active = new Set(
-            tiles.flatMap(({ data }) =>
-                data.coverage ? [data.pixels, data.coverage] : [data.pixels],
-            ),
-        );
-        for (const [pixels, texture] of this.textures) {
-            if (!active.has(pixels)) {
+    private releaseCoverageTexturesExcept(tiles: ReadonlyArray<{ data: PatternTile }>): void {
+        const active = new Set(tiles.flatMap(({ data }) => (data.coverage ? [data.coverage] : [])));
+        for (const [coverage, texture] of this.coverageTextures) {
+            if (!active.has(coverage)) {
                 this.gl.deleteTexture(texture);
-                this.textures.delete(pixels);
+                this.coverageTextures.delete(coverage);
             }
         }
     }
+}
+
+function bindTexture(gl: WebGLRenderingContext, unit: number, texture: WebGLTexture): void {
+    gl.activeTexture(gl.TEXTURE0 + unit);
+    gl.bindTexture(gl.TEXTURE_2D, texture);
 }
 
 interface PatternLocations {

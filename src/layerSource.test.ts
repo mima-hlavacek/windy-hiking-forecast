@@ -145,6 +145,65 @@ describe('forecastTime', () => {
         expect(forecastTime(ecmwf, 361 * HOUR, null, 'instant')).toBe(361 * HOUR);
         expect(forecastTime(ecmwf, 364 * HOUR, null, 'instant')).toBeNull();
     });
+
+    // Seven days, each starting at its 00:00 UTC step.
+    const days = every(24, 0, 144);
+
+    it.each([
+        ['at the start of a day', 24, 24],
+        ['in the afternoon of a day', 24 + 15, 24],
+        ['just before a day ends', 47.99, 24],
+        ['on the last day', 150, 144],
+        ['before the first day', -0.5, null],
+        ['after the last day', 168, null],
+    ])('over any base, shows the day containing a time %s by its step', (_, at, step) => {
+        // given
+        const timestamp = at * HOUR;
+
+        // when
+        const overRadar = forecastTime(days, timestamp, null, 'periodStart');
+        const overForecast = forecastTime(days, timestamp, ecmwf, 'periodStart');
+
+        // then
+        const expected = step === null ? null : step * HOUR;
+        expect(overRadar).toBe(expected);
+        expect(overForecast).toBe(expected);
+    });
+
+    it('shows a period starting at a step by the last step at or before the time', () => {
+        fc.assert(
+            fc.property(steps, fc.integer({ min: -2e12, max: 2e12 }), (own, timestamp) => {
+                // given
+                const stepsUpToTime = own.filter(step => step <= timestamp);
+
+                // when
+                const time = forecastTime(own, timestamp, null, 'periodStart');
+
+                // then
+                fc.pre(time !== null);
+                expect(time).toBe(stepsUpToTime.at(-1));
+            }),
+        );
+    });
+
+    it('shows the latest step of a timeless layer at any time, or none without steps', () => {
+        fc.assert(
+            fc.property(
+                fc.oneof(steps, fc.constant([])),
+                fc.integer({ min: -2e12, max: 2e12 }),
+                (own, timestamp) => {
+                    // given
+                    const latest = own.at(-1) ?? null;
+
+                    // when
+                    const time = forecastTime(own, timestamp, own, 'timeless');
+
+                    // then
+                    expect(time).toBe(latest);
+                },
+            ),
+        );
+    });
 });
 
 describe('effectiveLevel', () => {
