@@ -8,15 +8,6 @@ export type Threshold = { from: number /* base units */; density: number /* 0..1
 // One dither pattern: its thresholds and the colour its cells are drawn in.
 export type PatternSet = { thresholds: Threshold[]; color: string /* '#rrggbb' */ };
 
-export type DitherKind = 'scalar' | 'categorical' | 'cloudRain';
-
-// The selected overlay's defaults with the user's overrides applied.
-export type DitherSets =
-    | { kind: 'scalar' | 'categorical'; primary: PatternSet }
-    | { kind: 'cloudRain'; primary: PatternSet /* clouds */; secondary: PatternSet /* rain */ };
-
-export type PatternId = 'primary' | 'secondary';
-
 // Forward and reverse conversion between base units and one display unit.
 export interface UnitConversion {
     forward: (base: number) => number;
@@ -74,14 +65,6 @@ export function categoryThresholds(bounds: ReadonlyArray<number>): Threshold[] {
         from,
         density: cellsToDensity(index + 1),
     }));
-}
-
-export function cloudRainSets(): DitherSets {
-    return {
-        kind: 'cloudRain',
-        primary: { thresholds: CLOUD_THRESHOLDS.map(t => ({ ...t })), color: DEFAULT_COLOR },
-        secondary: { thresholds: RAIN_THRESHOLDS.map(t => ({ ...t })), color: DEFAULT_RAIN_COLOR },
-    };
 }
 
 export function unitConversion(metric: Metric, unit: MetricItem = metric.metric): UnitConversion {

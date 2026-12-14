@@ -9,10 +9,13 @@ describe('picker rows during a gesture', () => {
         const render = createPickerRows(container);
         render([
             { id: 'base', label: 'Temperature', value: '10 °C' },
+            { id: 'rain', label: 'Rain', value: '2 mm' },
+            { id: 'clouds', label: 'Cloud cover', value: '70 %' },
             { id: 'wind', label: 'Wind', value: '5 kt' },
         ]);
+        expect(container.textContent).toContain('Wind5 kt');
         const targets = Array.from(container.querySelectorAll('div, span'));
-        const windRow = container.lastElementChild as HTMLElement;
+        const firstRow = container.firstElementChild as HTMLElement;
 
         for (const rows of [
             [
@@ -30,8 +33,8 @@ describe('picker rows during a gesture', () => {
             ).toHaveLength(rows.length);
         }
 
-        expect(windRow.hidden).toBe(false);
-        expect(windRow.textContent).toBe('Wind8 kt');
+        expect(firstRow.hidden).toBe(false);
+        expect(firstRow.textContent).toBe('Wind8 kt');
         container.remove();
     });
 });

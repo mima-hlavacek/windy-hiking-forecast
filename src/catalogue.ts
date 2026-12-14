@@ -11,9 +11,11 @@ import { categoryBounds } from './categoryBounds';
 import { effectiveLevel, forecastTime, modelOptions } from './layerSource';
 import { noDataRuleOf } from './passthrough';
 import {
+    CLOUD_THRESHOLDS,
     DEFAULT_COLOR,
+    DEFAULT_RAIN_COLOR,
+    RAIN_THRESHOLDS,
     categoryThresholds,
-    cloudRainSets,
     legendThresholds,
     metricIsInvertible,
 } from './thresholds';
@@ -29,7 +31,7 @@ import type { ColorGradient, LoadedTranslations } from '@windy/types';
 import type { SearchRange } from './categoryBounds';
 import type { LayerSource, LevelId, ProductId, ValueTime } from './layerSource';
 import type { NoDataRule } from './passthrough';
-import type { DitherKind, DitherSets, PatternId, PatternSet } from './thresholds';
+import type { PatternSet, Threshold } from './thresholds';
 
 export type OverlayId = keyof typeof overlays;
 
@@ -39,44 +41,21 @@ export interface Category {
     bound: number;
 }
 
-// What one pattern shows, for labelling the legend and the editor: values of a metric (scalar and
-// cloudRain patterns) or categories.
-export type PatternSource =
-    | { label: string; metric: Metric }
-    | { label: string; categories: Category[] };
+export type PatternSource = { metric: Metric } | { categories: Category[] };
 
 export interface CatalogueEntry {
     overlay: OverlayId;
-    layer: Layers; // the overlay's single tileLayer layer
-    name: string; // overlay.getName()
-    kind: DitherKind;
+    layer: Layers;
+    name: string;
     noData: NoDataRule;
-    primary: PatternSource;
-    secondary: PatternSource | null; // cloudRain's rain
-    secondaryLayer: Layers | null; // the layer the secondary pattern is drawn from
-    defaults: DitherSets;
-    providers: ReadonlyArray<ProductId>; // the models that offer the overlay
-    hasLevels: boolean; // whether Windy offers the overlay above the surface
+    source: PatternSource;
+    defaults: PatternSet;
+    providers: ReadonlyArray<ProductId>;
+    hasLevels: boolean;
     valueTime: ValueTime;
 }
 
-// The render params of the layers an entry's patterns are drawn from.
-export interface PatternRenderParams {
-    primary: FullRenderParameters;
-    secondary: FullRenderParameters | null;
-}
-
-// One pattern of the selected overlay, with what it shows and how it is drawn.
-export interface Pattern {
-    pattern: PatternId;
-    source: PatternSource;
-    set: PatternSet;
-}
-
-type Patterns = Pick<
-    CatalogueEntry,
-    'kind' | 'primary' | 'secondary' | 'secondaryLayer' | 'defaults'
->;
+type PatternDefinition = Pick<CatalogueEntry, 'source' | 'defaults'>;
 
 type AnyOverlay = (typeof overlays)[OverlayId];
 
@@ -88,8 +67,8 @@ type AnyOverlay = (typeof overlays)[OverlayId];
 const EXCLUDED_OVERLAYS: ReadonlyArray<OverlayId> = ['ccl', 'ptype'];
 
 // Overlays whose values describe the period ending at their forecast step: rain totals (Windy's
-// picker labels them "(3h)"), maximum gusts and lightning density. The clouds overlay is listed for
-// its rain; its cloud cover, from the same step, then shows up to one step after the selected time.
+// picker labels them "(3h)"), maximum gusts and lightning density. Cloud cover uses the same step
+// as rain so they align over radar and satellite too.
 const PERIOD_END_OVERLAYS: ReadonlyArray<OverlayId> = ['rain', 'clouds', 'gust', 'thunder'];
 
 // Renderers that draw Windy's standard data tiles from the selected time alone, with what a step's
@@ -111,19 +90,20 @@ interface DataLayer {
     renderer: TileRenderer;
 }
 
-const CLOUD_RAIN_OVERLAY: OverlayId = 'clouds';
-
-// The clouds overlay's tiles hold cloud cover in R and rain in G, but Windy's tile preprocessor
-// passes only one value per layer through. The rain is therefore drawn from the rain overlay's
-// tiles (rain in R, log-scaled), which Windy also labels as 3-hour precipitation, whose values
-// match the clouds tiles' rain, and which the same models offer.
-const CLOUD_RAIN_SECONDARY_OVERLAY: OverlayId = 'rain';
-
-// The clouds overlay names only the rain (as its `overlayMetric`), so the patterns' metrics are
-// listed here.
-const CLOUD_RAIN_CHANNELS: Record<PatternId, { label: string; metric: MetricIdent }> = {
-    primary: { label: 'Clouds', metric: 'clouds' },
-    secondary: { label: 'Rain', metric: 'rain' },
+// Windy's clouds overlay names rain as its metric, but its passthrough value is cloud cover.
+// The separate rain tiles expose the same 3-hour rain amount as a passthrough value of their own.
+const BUILT_IN_PATTERNS: Partial<
+    Record<
+        OverlayId,
+        {
+            metric: MetricIdent;
+            thresholds: ReadonlyArray<Threshold>;
+            color: string;
+        }
+    >
+> = {
+    clouds: { metric: 'clouds', thresholds: CLOUD_THRESHOLDS, color: DEFAULT_COLOR },
+    rain: { metric: 'rain', thresholds: RAIN_THRESHOLDS, color: DEFAULT_RAIN_COLOR },
 };
 
 const MIN_LEGEND_LINES = 2;
@@ -134,14 +114,6 @@ export function buildCatalogue(): CatalogueEntry[] {
         const entry = catalogueEntry(id);
         return entry ? [entry] : [];
     });
-}
-
-// The legend and the editor show one bar or group per pattern, in this order.
-export function patternsOf(entry: CatalogueEntry, sets: DitherSets): Pattern[] {
-    const primary: Pattern = { pattern: 'primary', source: entry.primary, set: sets.primary };
-    return sets.kind === 'cloudRain' && entry.secondary
-        ? [primary, { pattern: 'secondary', source: entry.secondary, set: sets.secondary }]
-        : [primary];
 }
 
 // `redrawFinished` may deliver the base tile layer's FullRenderParameters. Only the weather
@@ -201,7 +173,7 @@ export async function resolveRenderParams(
     base: WeatherParameters,
     source: LayerSource,
     timestamp: number,
-): Promise<PatternRenderParams | null> {
+): Promise<FullRenderParameters | null> {
     const [calendar, baseCalendar] = await Promise.all([
         calendarOf(source.product),
         calendarOf(base.product),
@@ -216,17 +188,13 @@ export async function resolveRenderParams(
     }
     // The weather parameters name the dithered overlay, model and level, which select the data
     // its tiles are loaded from.
-    const weather = { ...toWeatherParams(base), product: source.product, level: source.level };
-    const [primary, secondary] = await Promise.all([
-        createFullRenderingParams(entry.layer, { ...weather, overlay: entry.overlay }, time),
-        entry.secondaryLayer &&
-            createFullRenderingParams(
-                entry.secondaryLayer,
-                { ...weather, overlay: CLOUD_RAIN_SECONDARY_OVERLAY },
-                time,
-            ),
-    ]);
-    return { primary, secondary };
+    const weather = {
+        ...toWeatherParams(base),
+        overlay: entry.overlay,
+        product: source.product,
+        level: source.level,
+    };
+    return createFullRenderingParams(entry.layer, weather, time);
 }
 
 // The models offered for the entry, like Windy's model switch: those visible in the current view
@@ -254,6 +222,10 @@ export function levelLabel(level: LevelId): string {
     return level === 'surface' ? t.SFC : `${levelsData[level][0]} ${levelsData[level][1]}`;
 }
 
+export function shortLevelLabel(level: LevelId): string {
+    return level === 'surface' ? t.SFC : levelsData[level][0];
+}
+
 // Names what sets a source apart from the base layer's, e.g. " · GFS · 850hPa", so that two picker
 // rows of the same overlay can be told apart. Short, because the picker is one line per row.
 export function sourceSuffix(source: LayerSource, base: LayerSource): string {
@@ -274,10 +246,13 @@ function catalogueEntry(id: OverlayId): CatalogueEntry | null {
         return null;
     }
     const defines = layers[layer].renderParams?.shaderDefines ?? [];
+    const name = overlay.getName(id === 'rain');
+    const variantName =
+        overlay.trans === 'INTERSUCHO_DFM' ? overlay.getName(true) : overlay.shortname;
     return {
         overlay: id,
         layer,
-        name: overlay.getName(),
+        name: variantName && variantName !== name ? `${name} ${variantName}` : name,
         noData: noDataRuleOf(defines),
         ...patterns,
         providers: overlay2product[id] ?? [],
@@ -312,9 +287,19 @@ function isTileRenderer(renderer: Renderers): renderer is TileRenderer {
     return Object.hasOwn(TILE_RENDERER_VALUE_TIMES, renderer);
 }
 
-function overlayPatterns(id: OverlayId, overlay: AnyOverlay): Patterns | null {
-    if (id === CLOUD_RAIN_OVERLAY) {
-        return cloudRainPatterns();
+function overlayPatterns(id: OverlayId, overlay: AnyOverlay): PatternDefinition | null {
+    const builtIn = BUILT_IN_PATTERNS[id];
+    if (builtIn) {
+        const builtInMetric = metrics[builtIn.metric];
+        return metricIsInvertible(builtInMetric)
+            ? {
+                  source: { metric: builtInMetric },
+                  defaults: {
+                      thresholds: builtIn.thresholds.map(threshold => ({ ...threshold })),
+                      color: builtIn.color,
+                  },
+              }
+            : null;
     }
     // Undefined at runtime for overlays without values (hurricanes, heatmaps, …).
     const metric = overlay.overlayMetric as Metric | undefined;
@@ -323,40 +308,18 @@ function overlayPatterns(id: OverlayId, overlay: AnyOverlay): Patterns | null {
         return null;
     }
     return legend.isDiscrete
-        ? categoricalPatterns(id, overlay, metric, legend)
-        : scalarPatterns(overlay.getName(), metric, legend);
-}
-
-function cloudRainPatterns(): Patterns | null {
-    const { primary, secondary } = CLOUD_RAIN_CHANNELS;
-    const primaryMetric = metrics[primary.metric];
-    const secondaryMetric = metrics[secondary.metric];
-    const secondaryLayer =
-        singleTileLayer(overlays[CLOUD_RAIN_SECONDARY_OVERLAY].layers ?? [])?.layer ?? null;
-    if (
-        !secondaryLayer ||
-        !metricIsInvertible(primaryMetric) ||
-        !metricIsInvertible(secondaryMetric)
-    ) {
-        return null;
-    }
-    return {
-        kind: 'cloudRain',
-        primary: { label: primary.label, metric: primaryMetric },
-        secondary: { label: secondary.label, metric: secondaryMetric },
-        secondaryLayer,
-        defaults: cloudRainSets(),
-    };
+        ? categoricalPattern(id, overlay, metric, legend)
+        : scalarPattern(metric, legend);
 }
 
 // Discrete legends name their categories but carry no values, so each category's bound is found
 // where the metric's `convertValue` starts naming it, across the overlay's default colour gradient.
-function categoricalPatterns(
+function categoricalPattern(
     id: OverlayId,
     overlay: AnyOverlay,
     metric: Metric,
     legend: DiscreteLegend,
-): Patterns | null {
+): PatternDefinition | null {
     const keys = legend.labels.map(([key]) => key);
     const range = gradientRange(overlay.overlayColor?.defaultColorGradient ?? []);
     const bounds =
@@ -371,28 +334,23 @@ function categoricalPatterns(
         return null;
     }
     const categories = keys.map((key, i) => ({ key, bound: bounds[i] }));
-    const thresholds = categoryThresholds(bounds);
     return {
-        kind: 'categorical',
-        primary: { label: overlay.getName(), categories },
-        secondary: null,
-        secondaryLayer: null,
-        defaults: { kind: 'categorical', primary: { thresholds, color: DEFAULT_COLOR } },
+        source: { categories },
+        defaults: { thresholds: categoryThresholds(bounds), color: DEFAULT_COLOR },
     };
 }
 
-function scalarPatterns(label: string, metric: Metric, legend: Legend): Patterns | null {
+function scalarPattern(metric: Metric, legend: Legend): PatternDefinition | null {
     if (legend.lines.length < MIN_LEGEND_LINES || !metricIsInvertible(metric)) {
         return null;
     }
     // The base-value column: the per-unit label columns aren't always numbers (`1.5k`, `FL150`).
-    const thresholds = legendThresholds(legend.lines.map(line => line[0]));
     return {
-        kind: 'scalar',
-        primary: { label, metric },
-        secondary: null,
-        secondaryLayer: null,
-        defaults: { kind: 'scalar', primary: { thresholds, color: DEFAULT_COLOR } },
+        source: { metric },
+        defaults: {
+            thresholds: legendThresholds(legend.lines.map(line => line[0])),
+            color: DEFAULT_COLOR,
+        },
     };
 }
 
@@ -404,8 +362,4 @@ function gradientRange(gradient: ColorGradient): SearchRange | null {
 // Radar and satellite have no forecast calendar.
 async function calendarOf(product: ProductId): Promise<Calendar | undefined> {
     return products[product].getCalendar();
-}
-
-function shortLevelLabel(level: LevelId): string {
-    return level === 'surface' ? t.SFC : levelsData[level][0];
 }

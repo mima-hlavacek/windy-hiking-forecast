@@ -1,94 +1,180 @@
-<!-- The section isn't interactive: its keydown handler only keeps keys from Windy's shortcuts. -->
+<!-- The section only intercepts control keystrokes before they reach Windy's map shortcuts. -->
 <!-- svelte-ignore a11y-no-static-element-interactions -->
 <section class="slo-panel" on:keydown={stopWindyShortcuts}>
-    {#if entry && sets && ditheredSource}
-        <label class="slo-selector">
-            <span class="slo-selector-label">Dithered layer</span>
-            <select
-                class="slo-selector-select"
-                value={entry.overlay}
-                on:change={event => selectOverlay(event.currentTarget.value)}
-            >
-                {#each catalogue as option (option.overlay)}
-                    <option value={option.overlay}>{option.name}</option>
-                {/each}
-            </select>
-        </label>
-        <SourcePicker
-            {entry}
-            source={ditheredSource}
-            {locked}
-            {visibleProducts}
-            on:lock={event => setLocked(event.detail)}
-            on:change={event => chooseSource(event.detail)}
-        />
-
-        {#if notice}
-            <div class="slo-notice">{notice}</div>
-        {/if}
-
-        <DitherLegend {entry} {sets} {unitsRevision} />
+    {#if stackRows.length}
+        <div class="slo-legends">
+            {#each stackRows as row (row.id)}
+                <div class="slo-legend-entry">
+                    <DitherLegend
+                        label={row.entry.name}
+                        source={row.entry.source}
+                        pattern={row.pattern}
+                        {unitsRevision}
+                    />
+                    <SourcePicker
+                        entry={row.entry}
+                        source={row.source}
+                        locked={row.locked}
+                        {visibleProducts}
+                        on:lock={event => setLocked(row, event.detail)}
+                        on:change={event => chooseSource(row, event.detail)}
+                    />
+                    {#if idToNotice[row.id]}
+                        <div class="slo-notice slo-layer-notice">{idToNotice[row.id]}</div>
+                    {/if}
+                </div>
+            {/each}
+        </div>
     {:else}
-        <div class="slo-notice">This Windy version offers no layer the plugin can draw</div>
+        <div class="slo-notice">
+            {catalogue.length
+                ? 'No layers added'
+                : 'This Windy version offers no layer the plugin can draw'}
+        </div>
     {/if}
-    <button
-        type="button"
-        class="slo-button slo-open-settings"
-        aria-haspopup="dialog"
-        on:click={() => settingsDialog.showModal()}
-    >
-        <span aria-hidden="true">&#x2699;&#xfe0e;</span>
-        Settings
-    </button>
+    <div class="slo-panel-actions">
+        <button
+            type="button"
+            class="slo-button"
+            aria-haspopup="dialog"
+            on:click={() => layersDialog.showModal()}
+        >
+            Layers
+        </button>
+        <button
+            type="button"
+            class="slo-button"
+            aria-haspopup="dialog"
+            on:click={() => settingsDialog.showModal()}
+        >
+            Settings
+        </button>
+    </div>
 </section>
 
-<!-- The dialog keeps Windy's map shortcuts from handling keystrokes while it is open. -->
+<!-- Dialog keys stay with the native modal and its controls. -->
 <!-- svelte-ignore a11y-no-noninteractive-element-interactions -->
 <dialog
     class="slo-dialog"
-    aria-labelledby="slo-dialog-title"
-    bind:this={settingsDialog}
+    aria-labelledby="slo-layers-title"
+    closedby="any"
+    bind:this={layersDialog}
+    use:closeOnBackdrop
     on:keydown|stopPropagation
 >
     <header class="slo-dialog-header">
-        <h2 id="slo-dialog-title">Settings</h2>
+        <h2 id="slo-layers-title">Layers</h2>
         <button
             type="button"
             class="slo-button slo-dialog-done"
-            on:click={() => settingsDialog.close()}
+            on:click={() => layersDialog.close()}>Done</button
         >
-            Done
-        </button>
     </header>
     <div class="slo-dialog-body">
-        {#if entry && sets}
-            <ThresholdEditor
-                {entry}
-                {sets}
-                {unitsRevision}
-                collapsed={isMobileOrTablet}
-                on:preview={event => applySets(event.detail)}
-                on:save={event => saveOverride(event.detail.pattern, event.detail.override)}
-                on:reset={resetOverrides}
-            />
+        {#if stackRows.length > 1}
+            <p class="slo-priority-help">
+                The first layer with a visible pattern at each location takes priority.
+            </p>
         {/if}
-        <details class="slo-settings" open>
-            <summary>Settings</summary>
-            {#each rememberOptions as option (option.key)}
-                <label>
-                    <input
-                        type="checkbox"
-                        checked={settings[option.key]}
-                        on:change={event =>
-                            storeSettings({
-                                ...settings,
-                                [option.key]: event.currentTarget.checked,
-                            })}
-                    />
-                    {option.label}
-                </label>
+        <ol class="slo-layer-list">
+            {#each stackRows as row, index (row.id)}
+                {@const expanded = !collapsedLayerIds.includes(row.id)}
+                <li class="slo-layer">
+                    <div class="slo-layer-actions">
+                        <button
+                            type="button"
+                            class="slo-layer-name"
+                            aria-expanded={expanded}
+                            aria-controls="slo-layer-{row.id}"
+                            on:click={() => toggleLayerEditor(row.id)}
+                        >
+                            <span aria-hidden="true">{expanded ? '▾' : '▸'}</span>
+                            {row.label}
+                        </button>
+                        <button
+                            type="button"
+                            class="slo-button slo-layer-action"
+                            disabled={index === 0}
+                            aria-label="Move {row.label} up"
+                            title="Move up"
+                            on:click={() => moveLayer(row.id, -1)}>↑</button
+                        >
+                        <button
+                            type="button"
+                            class="slo-button slo-layer-action"
+                            disabled={index === stackRows.length - 1}
+                            aria-label="Move {row.label} down"
+                            title="Move down"
+                            on:click={() => moveLayer(row.id, 1)}>↓</button
+                        >
+                        <button
+                            type="button"
+                            class="slo-button slo-layer-action"
+                            aria-label="Remove {row.label}"
+                            title="Remove layer"
+                            on:click={() => removeLayer(row.id)}>×</button
+                        >
+                    </div>
+                    <div id="slo-layer-{row.id}" hidden={!expanded}>
+                        {#if expanded}
+                            <div class="slo-layer-editor">
+                                <ThresholdEditor
+                                    entry={row.entry}
+                                    pattern={row.pattern}
+                                    {unitsRevision}
+                                    on:preview={event => previewPattern(row.id, event.detail)}
+                                    on:save={event => savePattern(row.id, event.detail)}
+                                    on:reset={() => resetPattern(row.id)}
+                                />
+                            </div>
+                        {/if}
+                    </div>
+                </li>
             {/each}
-        </details>
+        </ol>
+        {#if catalogue.length}
+            <form class="slo-add-layer" on:submit|preventDefault={addLayer}>
+                <select aria-label="Layer to add" bind:value={overlayToAdd}>
+                    <option value="" disabled>Choose a layer</option>
+                    {#each catalogue as entry (entry.overlay)}
+                        <option value={entry.overlay}>{entry.name}</option>
+                    {/each}
+                </select>
+                <button type="submit" class="slo-button" disabled={!overlayToAdd}>Add layer</button>
+            </form>
+        {/if}
+    </div>
+</dialog>
+
+<!-- svelte-ignore a11y-no-noninteractive-element-interactions -->
+<dialog
+    class="slo-dialog"
+    aria-labelledby="slo-settings-title"
+    closedby="any"
+    bind:this={settingsDialog}
+    use:closeOnBackdrop
+    on:keydown|stopPropagation
+>
+    <header class="slo-dialog-header">
+        <h2 id="slo-settings-title">Settings</h2>
+        <button
+            type="button"
+            class="slo-button slo-dialog-done"
+            on:click={() => settingsDialog.close()}>Done</button
+        >
+    </header>
+    <div class="slo-dialog-body slo-settings">
+        {#each rememberOptions as option (option.key)}
+            <label>
+                <input
+                    type="checkbox"
+                    checked={settings[option.key]}
+                    on:change={event =>
+                        storeSettings({ ...settings, [option.key]: event.currentTarget.checked })}
+                />
+                {option.label}
+            </label>
+        {/each}
     </div>
 </dialog>
 
@@ -101,7 +187,7 @@
     import metrics from '@windy/metrics';
     import overlays from '@windy/overlays';
     import { createFullRenderingParams } from '@windy/renderUtils';
-    import { isMobileOrTablet, levels } from '@windy/rootScope';
+    import { levels } from '@windy/rootScope';
     import { singleclick } from '@windy/singleclick';
     import storage from '@windy/storage';
     import store from '@windy/store';
@@ -113,25 +199,21 @@
         buildCatalogue,
         effectiveSource,
         particleSource,
-        resolveRenderParams,
         sourceSuffix,
         toWeatherParams,
     } from './catalogue';
     import DitherLegend from './DitherLegend.svelte';
-    import DitherTileLayer from './DitherTileLayer';
+    import DitherStackLayer from './DitherStackLayer';
     import { sameSource } from './layerSource';
-    import { patternRanges, rangesKey } from './passthrough';
     import { createPickerRows } from './pickerRows';
     import config from './pluginConfig';
     import {
         SETTINGS_KEY,
         parseSettings,
-        resolveSets,
+        resolvePattern,
         startupLayers,
-        withOverride,
-        withSelected,
-        withSource,
-        withoutOverrides,
+        withAddedLayer,
+        withLayer,
     } from './settings';
     import SourcePicker from './SourcePicker.svelte';
     import ThresholdEditor from './ThresholdEditor.svelte';
@@ -143,11 +225,12 @@
         RGBNumValues,
     } from '@windy/d.ts.files/interpolatorTypes.d';
     import type { FullRenderParameters, LatLon, WeatherParameters } from '@windy/interfaces.d';
-    import type { CatalogueEntry, OverlayId, PatternRenderParams } from './catalogue';
+    import type { CatalogueEntry, OverlayId } from './catalogue';
+    import type { LayerNotice } from './DitherStackLayer';
     import type { LayerSource, ProductId } from './layerSource';
     import type { PickerRow } from './pickerRows';
-    import type { PatternOverride, SourceOverride, StoredSettings } from './settings';
-    import type { DitherSets, PatternId } from './thresholds';
+    import type { PatternOverride, StoredSettings } from './settings';
+    import type { PatternSet } from './thresholds';
 
     type PickerSourceId = PickerRow['id'];
 
@@ -158,11 +241,13 @@
         sample: (latLon: LatLon, abort: AbortController) => Promise<string>;
     }
 
-    // A pattern layer loading hidden, to replace the visible one once its tiles are drawn.
-    interface PatternSwap {
-        layer: DitherTileLayer;
-        abort: AbortController;
-        syncId: number; // the latest sync that asked for this layer
+    interface StackRow {
+        id: string;
+        entry: CatalogueEntry;
+        source: LayerSource;
+        pattern: PatternSet;
+        label: string;
+        locked: boolean;
     }
 
     // The interpolator answers from tiles loaded for the view, so a point outside it may never get a
@@ -171,38 +256,33 @@
 
     const DRAG_UPDATE_INTERVAL_MS = 100;
 
-    const NOT_AVAILABLE = 'Not available for this time';
-    const LOAD_FAILED = 'Could not load this layer';
-
     const { name } = config;
-
     const catalogue = buildCatalogue();
+    const overlayToEntry = new Map<string, CatalogueEntry>(
+        catalogue.map(entry => [entry.overlay, entry]),
+    );
+    const fallbackOverlay = catalogue.at(0)?.overlay;
     const rememberOptions = [
+        { key: 'rememberStack', label: 'Remember last layer stack' },
         { key: 'rememberBaseLayer', label: 'Remember last base layer' },
-        { key: 'rememberSecondLayer', label: 'Remember last second layer' },
     ] as const;
     let settings = loadSettings();
-    const startup = startupLayers(settings);
-    // Undefined only when Windy's definitions changed so much that no overlay passes the
-    // catalogue's rules; the panel then says so and the plugin draws nothing.
-    let entry: CatalogueEntry | undefined = entryFor(startup.selected) ?? catalogue.at(0);
-    let sets: DitherSets | undefined = entry && resolvedSets(entry);
-    // The model and level the dithered layer is drawn from, as of the last sync.
-    let ditheredSource: LayerSource | undefined =
-        entry && effectiveSource(entry, getCurrentWeatherParams(), storedSource(entry));
-    let visibleProducts: ProductId[] = store.get('visibleProducts');
-    // Whether the dithered layer follows the base layer's model and level.
-    $: locked = !entry || !settings.overrides[entry.overlay]?.source;
-    // Bumped on every unit change, so the legend and the editor relabel their values.
-    let unitsRevision = 0;
-    // Why the dithered layer isn't drawn.
-    let notice: typeof NOT_AVAILABLE | typeof LOAD_FAILED | null = null;
-    let settingsDialog: HTMLDialogElement;
+    const startup = startupLayers(settings, fallbackOverlay);
+    settings = { ...settings, stack: startup.stack };
 
+    const stackLayer = new DitherStackLayer();
+    let displayedBase = getCurrentWeatherParams();
+    let idToPreview: Record<string, PatternSet> = {};
+    let idToNotice: Partial<Record<string, LayerNotice | null>> = {};
+    let visibleProducts: ProductId[] = store.get('visibleProducts');
+    let unitsRevision = 0;
+    let layersDialog: HTMLDialogElement;
+    let settingsDialog: HTMLDialogElement;
+    let collapsedLayerIds: string[] = [];
+    let overlayToAdd = '';
     let isMounted = false;
-    let patternLayer: DitherTileLayer | null = null;
-    let pendingSwap: PatternSwap | null = null;
-    let patternSyncId = 0;
+
+    $: stackRows = rowsFor(settings, displayedBase, idToPreview);
 
     let marker: L.Marker | null = null;
     let pickerRows: PickerRow[] = [];
@@ -224,9 +304,7 @@
         if (startup.baseOverlay) {
             store.set('overlay', startup.baseOverlay);
         }
-        if (entry && entry.overlay !== settings.selected) {
-            storeSettings(withSelected(settings, entry.overlay));
-        }
+        stackLayer.addTo(map);
         rememberBaseOverlay();
 
         singleclick.on(name, showPickerData);
@@ -239,7 +317,7 @@
         store.on('overlay', rememberBaseOverlay);
         window.addEventListener('online', handleOnline);
 
-        void syncPatternLayer(getCurrentWeatherParams());
+        syncStack(getCurrentWeatherParams());
     });
 
     onDestroy(() => {
@@ -256,7 +334,7 @@
         store.off('overlay', rememberBaseOverlay);
         window.removeEventListener('online', handleOnline);
         hideMarker();
-        removePatternLayers();
+        stackLayer.remove();
     });
 
     function rememberBaseOverlay() {
@@ -266,62 +344,123 @@
         }
     }
 
-    function selectOverlay(overlay: string) {
-        const selected = entryFor(overlay);
-        if (!selected) {
+    function addLayer() {
+        const entry = overlayToEntry.get(overlayToAdd);
+        if (!entry) {
             return;
         }
-        entry = selected;
-        storeSettings(withSelected(settings, selected.overlay));
-        sets = resolvedSets(selected);
-        // The layers on the map draw the previous entry's data, which the new sets don't fit.
-        removePatternLayers();
-        void syncPatternLayer(getCurrentWeatherParams());
+        overlayToAdd = '';
+        updateStack(withAddedLayer(settings, entry.overlay));
+    }
+
+    function toggleLayerEditor(id: string) {
+        collapsedLayerIds = collapsedLayerIds.includes(id)
+            ? collapsedLayerIds.filter(layerId => layerId !== id)
+            : [...collapsedLayerIds, id];
+    }
+
+    function moveLayer(id: string, direction: -1 | 1) {
+        const index = settings.stack.indexOf(id);
+        const other = index + direction;
+        if (index < 0 || other < 0 || other >= settings.stack.length) {
+            return;
+        }
+        const stack = [...settings.stack];
+        [stack[index], stack[other]] = [stack[other], stack[index]];
+        storeSettings({ ...settings, stack });
+        stackLayer.setOrder(stack);
         refreshOpenPicker();
     }
 
-    // Unlocking keeps the current model and level, so nothing changes until one is chosen.
-    function setLocked(lock: boolean) {
-        if (entry && ditheredSource) {
-            storeSettings(withSource(settings, entry.overlay, lock ? undefined : ditheredSource));
-            void syncPatternLayer(getCurrentWeatherParams());
-        }
+    function removeLayer(id: string) {
+        collapsedLayerIds = collapsedLayerIds.filter(layerId => layerId !== id);
+        clearPreview(id);
+        delete idToNotice[id];
+        idToNotice = { ...idToNotice };
+        updateStack({ ...settings, stack: settings.stack.filter(layerId => layerId !== id) });
     }
 
-    function chooseSource(requested: LayerSource) {
-        if (entry) {
-            // Stored as drawn: a level the chosen model lacks falls back the way Windy's does.
-            const chosen = effectiveSource(entry, getCurrentWeatherParams(), requested);
-            storeSettings(withSource(settings, entry.overlay, chosen));
-            void syncPatternLayer(getCurrentWeatherParams());
-        }
+    function setLocked(row: StackRow, locked: boolean) {
+        updateStack(withLayer(settings, row.id, { source: locked ? undefined : row.source }));
     }
 
-    function saveOverride(pattern: PatternId, override: PatternOverride) {
-        if (entry) {
-            storeSettings(withOverride(settings, entry.overlay, pattern, override));
-            applySets(resolvedSets(entry));
-        }
+    function chooseSource(row: StackRow, requested: LayerSource) {
+        const source = effectiveSource(row.entry, getCurrentWeatherParams(), requested);
+        updateStack(withLayer(settings, row.id, { source }));
     }
 
-    function resetOverrides() {
-        if (entry) {
-            storeSettings(withoutOverrides(settings, entry.overlay));
-            applySets(resolvedSets(entry));
-        }
+    function previewPattern(id: string, pattern: PatternSet) {
+        idToPreview = { ...idToPreview, [id]: pattern };
+        syncStack(getCurrentWeatherParams());
     }
 
-    // Repaints with new thresholds or colours. A layer whose tiles don't fit the new thresholds'
-    // value ranges keeps its pattern until a layer that fits replaces it.
-    function applySets(next: DitherSets) {
-        sets = next;
-        const shown = [patternLayer, pendingSwap?.layer].filter(
-            (layer): layer is DitherTileLayer => layer !== undefined && layer !== null,
+    function savePattern(id: string, override: PatternOverride) {
+        clearPreview(id);
+        updateStack(
+            withLayer(settings, id, {
+                pattern: { ...settings.idToLayer[id].pattern, ...override },
+            }),
         );
-        shown.filter(layer => layer.fits(next)).forEach(layer => layer.setSets(next));
-        if (shown.some(layer => !layer.fits(next))) {
-            void syncPatternLayer(getCurrentWeatherParams());
+    }
+
+    function resetPattern(id: string) {
+        clearPreview(id);
+        updateStack(withLayer(settings, id, { pattern: undefined }));
+    }
+
+    function clearPreview(id: string) {
+        if (Object.hasOwn(idToPreview, id)) {
+            delete idToPreview[id];
+            idToPreview = { ...idToPreview };
         }
+    }
+
+    function updateStack(next: StoredSettings) {
+        storeSettings(next);
+        syncStack(getCurrentWeatherParams());
+        refreshOpenPicker();
+    }
+
+    function closeOnBackdrop(dialog: HTMLDialogElement) {
+        if ('closedBy' in HTMLDialogElement.prototype) {
+            return undefined;
+        }
+        let startedOnBackdrop = false;
+
+        // Native dialogs retarget backdrop events to the dialog itself. Check both endpoints
+        // so dragging from a control to the backdrop leaves the editor open.
+        function isBackdrop(event: MouseEvent): boolean {
+            if (event.target !== dialog) {
+                return false;
+            }
+            const { left, right, top, bottom } = dialog.getBoundingClientRect();
+            return (
+                event.clientX < left ||
+                event.clientX >= right ||
+                event.clientY < top ||
+                event.clientY >= bottom
+            );
+        }
+
+        function start(event: PointerEvent) {
+            startedOnBackdrop = event.isPrimary && event.button === 0 && isBackdrop(event);
+        }
+
+        function dismiss(event: MouseEvent) {
+            if (startedOnBackdrop && isBackdrop(event)) {
+                dialog.close();
+            }
+            startedOnBackdrop = false;
+        }
+
+        dialog.addEventListener('pointerdown', start);
+        dialog.addEventListener('click', dismiss);
+        return {
+            destroy() {
+                dialog.removeEventListener('pointerdown', start);
+                dialog.removeEventListener('click', dismiss);
+            },
+        };
     }
 
     // Windy's keyboard shortcuts also fire while a plugin control has the focus, and take over the
@@ -354,7 +493,7 @@
     function handleRedrawFinished(params: WeatherParameters | FullRenderParameters) {
         // The base overlay may have changed, and with it the renderer owning the interpolator.
         cachedInterpolator = null;
-        void syncPatternLayer(toWeatherParams(params));
+        syncStack(toWeatherParams(params));
     }
 
     function handleMetricChanged() {
@@ -362,21 +501,25 @@
         refreshOpenPicker();
     }
 
-    // While locked, the model Windy picks for some overlays depends on the map's position (cams or
-    // camsEu, the regional ICON models), and moving the map emits no redrawFinished. A layer that
-    // couldn't be loaded is tried again, as the network may be back.
+    // A move can change the model Windy chooses for a locked entry without redrawing the base.
     function handleMapMoved() {
         const base = getCurrentWeatherParams();
-        const current = entry && effectiveSource(entry, base, storedSource(entry));
-        const sourceChanged = current && ditheredSource && !sameSource(current, ditheredSource);
-        if (sourceChanged || notice === LOAD_FAILED) {
-            void syncPatternLayer(base);
+        if (
+            stackRows.some(
+                row =>
+                    !sameSource(
+                        row.source,
+                        effectiveSource(row.entry, base, settings.idToLayer[row.id].source),
+                    ) || idToNotice[row.id] === 'Could not load this layer',
+            )
+        ) {
+            syncStack(base);
         }
     }
 
     function handleOnline() {
-        if (notice === LOAD_FAILED) {
-            void syncPatternLayer(getCurrentWeatherParams());
+        if (stackRows.some(row => idToNotice[row.id] === 'Could not load this layer')) {
+            syncStack(getCurrentWeatherParams());
         }
     }
 
@@ -384,125 +527,60 @@
         visibleProducts = store.get('visibleProducts');
     }
 
-    async function syncPatternLayer(base: WeatherParameters) {
-        const current = entry;
-        if (!isMounted || !current) {
+    function syncStack(base: WeatherParameters) {
+        displayedBase = base;
+        if (!isMounted) {
             return;
         }
-        const syncId = ++patternSyncId;
-        const source = effectiveSource(current, base, storedSource(current));
-        ditheredSource = source;
+        const rows = rowsFor(settings, base, idToPreview);
+        const timestamp = store.get('timestamp');
+        stackLayer.setOrder(rows.map(row => row.id));
+        for (const row of rows) {
+            void syncRow(row, base, timestamp);
+        }
+    }
 
-        try {
-            const params = await resolveRenderParams(current, base, source, store.get('timestamp'));
-            if (!isMounted || syncId !== patternSyncId) {
-                return;
+    async function syncRow(row: StackRow, base: WeatherParameters, timestamp: number) {
+        const notice = await stackLayer.sync(
+            row.id,
+            row.entry,
+            row.source,
+            row.pattern,
+            base,
+            timestamp,
+        );
+        if (notice !== undefined && isMounted) {
+            if (idToNotice[row.id] !== notice) {
+                idToNotice = { ...idToNotice, [row.id]: notice };
             }
-            if (!params) {
-                // Stale tiles of another forecast time would be misleading.
-                notice = NOT_AVAILABLE;
-                removePatternLayers();
-                refreshOpenPicker();
-                return;
+            refreshOpenPicker();
+        }
+    }
+
+    function rowsFor(
+        current: StoredSettings,
+        base: WeatherParameters,
+        previews: Record<string, PatternSet>,
+    ): StackRow[] {
+        const baseLayerSource = baseSource(base);
+        return current.stack.flatMap(id => {
+            const layer = current.idToLayer[id];
+            const entry = overlayToEntry.get(layer.overlay);
+            if (!entry) {
+                return [];
             }
-            notice = null;
-
-            const renderKey = patternRenderKey(current, params);
-            await replacePatternLayer(renderKey, params, current, syncId);
-            if (isMounted && patternLayer?.renderKey === renderKey) {
-                refreshOpenPicker();
-            }
-        } catch (error) {
-            console.error('Second Layer Overlay: layer setup failed', error);
-            if (isMounted && syncId === patternSyncId) {
-                showLoadFailure();
-            }
-        }
-    }
-
-    // Layers with the same key draw the same tiles.
-    function patternRenderKey(current: CatalogueEntry, params: PatternRenderParams): string {
-        const paths = [params.primary.fullPath, params.secondary?.fullPath ?? ''];
-        const ranges = sets ? rangesKey(patternRanges(sets)) : '';
-        return [current.overlay, ...paths, ranges].join('|');
-    }
-
-    // The next layer loads hidden and replaces the visible one once its tiles are drawn, so the
-    // pattern doesn't flash while the forecast time, the model or the value ranges change.
-    async function replacePatternLayer(
-        renderKey: string,
-        params: PatternRenderParams,
-        source: CatalogueEntry,
-        syncId: number,
-    ): Promise<void> {
-        if (!sets) {
-            return;
-        }
-        if (patternLayer?.renderKey === renderKey) {
-            cancelPendingPatternSwap();
-            return;
-        }
-        if (pendingSwap?.layer.renderKey === renderKey) {
-            pendingSwap.syncId = syncId;
-            return;
-        }
-
-        cancelPendingPatternSwap();
-
-        const swap: PatternSwap = {
-            layer: new DitherTileLayer(renderKey, params, source.noData, sets),
-            abort: new AbortController(),
-            syncId,
-        };
-        pendingSwap = swap;
-        swap.layer.addTo(map);
-        swap.layer.setPatternOpacity(0);
-
-        const ready = await swap.layer.waitForVisibleTiles(swap.abort.signal);
-        // A swap that is no longer pending has been cancelled, which removed its layer.
-        if (pendingSwap !== swap) {
-            return;
-        }
-        if (swap.syncId !== patternSyncId) {
-            cancelPendingPatternSwap();
-            return;
-        }
-        // A pending layer is only not ready when every tile in view failed to download. Keeping the
-        // visible layer would show another time or model unannounced.
-        if (!ready) {
-            console.error('Second Layer Overlay: no tile in view could be downloaded');
-            showLoadFailure();
-            return;
-        }
-
-        pendingSwap = null;
-        const previousLayer = patternLayer;
-        patternLayer = swap.layer;
-        swap.layer.setPatternOpacity(1);
-        previousLayer?.remove();
-    }
-
-    // The only place a pending layer is removed: leaflet-gl throws when a layer that isn't on the
-    // map is removed again.
-    function cancelPendingPatternSwap() {
-        const swap = pendingSwap;
-        pendingSwap = null;
-        swap?.abort.abort();
-        swap?.layer.remove();
-    }
-
-    function removePatternLayers() {
-        cancelPendingPatternSwap();
-        patternLayer?.remove();
-        patternLayer = null;
-    }
-
-    // The panel and the picker already name the new source, which the layers on the map don't
-    // show.
-    function showLoadFailure() {
-        notice = LOAD_FAILED;
-        removePatternLayers();
-        refreshOpenPicker();
+            const source = effectiveSource(entry, base, layer.source);
+            return [
+                {
+                    id,
+                    entry,
+                    source,
+                    label: entry.name + sourceSuffix(source, baseLayerSource),
+                    pattern: previews[id] ?? resolvePattern(entry, layer.pattern),
+                    locked: layer.source === undefined,
+                },
+            ];
+        });
     }
 
     function getCurrentWeatherParams(): WeatherParameters {
@@ -517,19 +595,6 @@
         };
     }
 
-    function entryFor(overlay: string): CatalogueEntry | undefined {
-        return catalogue.find(candidate => candidate.overlay === overlay);
-    }
-
-    function resolvedSets({ defaults, overlay }: CatalogueEntry): DitherSets {
-        return resolveSets(defaults, settings.overrides[overlay]);
-    }
-
-    // Undefined while the overlay is locked to the base layer's model and level.
-    function storedSource({ overlay }: CatalogueEntry): SourceOverride | undefined {
-        return settings.overrides[overlay]?.source;
-    }
-
     function loadSettings(): StoredSettings {
         let raw: unknown = null;
         try {
@@ -538,7 +603,13 @@
             // Unparseable stored data must not keep the plugin from starting.
             console.warn('Second Layer Overlay: ignoring unreadable stored settings', error);
         }
-        return parseSettings(raw, entryFor, levels, overlay => Object.hasOwn(overlays, overlay));
+        return parseSettings(
+            raw,
+            overlay => overlayToEntry.get(overlay),
+            levels,
+            overlay => Object.hasOwn(overlays, overlay),
+            fallbackOverlay,
+        );
     }
 
     function storeSettings(next: StoredSettings) {
@@ -611,15 +682,10 @@
         }
     }
 
-    // The base overlay, the dithered layer unless it repeats the base overlay, and the wind shown
-    // by the base overlay's particles unless one of the other rows already shows that wind: the
-    // base overlay's own, or the dithered layer's wind from the particles' model and level.
     function pickerSources(base: WeatherParameters): PickerSource[] {
-        const dithered = entry;
         const baseOverlay = base.overlay as OverlayId;
         const baseLayerSource = baseSource(base);
-        const fromBaseSource =
-            ditheredSource !== undefined && sameSource(ditheredSource, baseLayerSource);
+        const seen = [{ overlay: baseOverlay, source: baseLayerSource }];
         const sources: PickerSource[] = [
             {
                 id: 'base',
@@ -627,26 +693,32 @@
                 sample: (latLon, abort) => sampleBase(baseOverlay, latLon, abort),
             },
         ];
-        if (dithered && ditheredSource && !(dithered.overlay === baseOverlay && fromBaseSource)) {
+        for (const row of rowsFor(settings, base, idToPreview)) {
+            const { overlay } = row.entry;
+            if (
+                seen.some(item => item.overlay === overlay && sameSource(item.source, row.source))
+            ) {
+                continue;
+            }
+            seen.push({ overlay, source: row.source });
             sources.push({
-                id: 'dithered',
-                label: dithered.name + sourceSuffix(ditheredSource, baseLayerSource),
-                sample: (latLon, abort) => sampleDithered(dithered.overlay, latLon, abort),
+                id: `dithered:${row.id}`,
+                label: row.label,
+                sample: (latLon, abort) => sampleDithered(row, latLon, abort),
             });
         }
         const windLayer = windParticleLayer(baseOverlay);
-        const windShown =
-            baseOverlay === 'wind' ||
-            (dithered?.overlay === 'wind' &&
-                ditheredSource !== undefined &&
-                windLayer !== undefined &&
-                sameSource(ditheredSource, particleSource(windLayer, base)));
-        if (windLayer && !windShown && store.get('particlesAnim') !== 'off') {
-            sources.push({
-                id: 'wind',
-                label: overlays.wind.getName(),
-                sample: (latLon, abort) => sampleWind(windLayer, latLon, abort),
-            });
+        if (windLayer && store.get('particlesAnim') !== 'off') {
+            const windSource = particleSource(windLayer, base);
+            if (
+                !seen.some(item => item.overlay === 'wind' && sameSource(item.source, windSource))
+            ) {
+                sources.push({
+                    id: 'particles',
+                    label: overlays.wind.getName(),
+                    sample: (latLon, abort) => sampleWind(windLayer, latLon, abort),
+                });
+            }
         }
         return sources;
     }
@@ -661,12 +733,24 @@
     }
 
     async function sampleDithered(
-        overlay: OverlayId,
+        row: StackRow,
         latLon: LatLon,
         abort: AbortController,
     ): Promise<string> {
-        const values = await patternLayer?.sampleAt(latLon, abort);
-        return values ? pickerText(overlay, values) : '-';
+        const rendered = stackLayer.visibleSource(row.id);
+        if (!rendered || !sameSource(rendered.source, row.source)) {
+            return '-';
+        }
+        const values = await rendered.sampleAt(latLon, abort);
+        if (!values) {
+            return '-';
+        }
+        // Windy's combined clouds picker also prints precipitation. Cloud cover has its own row.
+        return row.entry.overlay === 'clouds'
+            ? Number.isFinite(values[0])
+                ? metrics.clouds.convertValue(values[0], ' ')
+                : '-'
+            : pickerText(row.entry.overlay, values);
     }
 
     async function sampleWind(
@@ -864,16 +948,39 @@
 </script>
 
 <style lang="less">
+    :global(#plugin-windy-plugin-second-layer-overlay:not(.plugin-mobile-bottom-small)) {
+        max-height: min(440px, 52dvh) !important;
+    }
+
     .slo-panel {
         box-sizing: border-box;
+        display: flex;
+        flex-direction: column;
+        max-height: min(420px, 49dvh);
         padding: 4px 12px;
     }
 
-    .slo-selector {
+    :global(.plugin-mobile-bottom-small) .slo-panel {
+        max-height: min(188px, 36dvh);
+    }
+
+    .slo-legends {
+        min-height: 0;
+        overflow: auto;
+        overscroll-behavior: contain;
+        padding-inline: 5px;
+        margin-inline: -5px;
+    }
+
+    .slo-legend-entry + .slo-legend-entry {
+        margin-top: 6px;
+    }
+
+    .slo-panel-actions {
         display: flex;
-        align-items: center;
-        gap: 8px;
-        margin-bottom: 6px;
+        flex-shrink: 0;
+        gap: 6px;
+        margin-top: 4px;
         font-size: 11px;
     }
 
@@ -888,37 +995,19 @@
         cursor: pointer;
     }
 
-    .slo-open-settings {
-        display: flex;
-        width: fit-content;
-        align-items: center;
-        gap: 4px;
-        font-size: 11px;
-    }
-
-    .slo-selector-label {
-        flex: 0 0 auto;
-        opacity: 0.7;
-    }
-
-    .slo-selector-select {
-        flex: 1 1 auto;
-        min-width: 0;
-        height: 20px;
-        padding: 0 2px;
-        border: 1px solid rgba(255, 255, 255, 0.25);
-        border-radius: 3px;
-        background: rgba(0, 0, 0, 0.25);
-        color: inherit;
-        font: inherit;
-        color-scheme: dark;
-        cursor: pointer;
+    .slo-button:disabled {
+        opacity: 0.4;
+        cursor: default;
     }
 
     .slo-notice {
         margin-bottom: 6px;
         font-size: 11px;
         color: #f2c94c;
+    }
+
+    .slo-layer-notice {
+        margin-top: 4px;
     }
 
     .slo-dialog {
@@ -976,20 +1065,73 @@
         overscroll-behavior: contain;
     }
 
-    .slo-settings {
-        margin-top: 6px;
-        font-size: 11px;
+    .slo-priority-help {
+        margin: 0 0 8px;
+        font-size: 12px;
     }
 
-    .slo-settings summary {
+    .slo-layer-list {
+        list-style: none;
+        margin: 0;
+        padding: 0;
+    }
+
+    .slo-layer + .slo-layer {
+        border-top: 1px solid rgba(255, 255, 255, 0.15);
+    }
+
+    .slo-layer-actions,
+    .slo-add-layer {
+        display: flex;
+        align-items: center;
+        gap: 4px;
+        padding-block: 4px;
+    }
+
+    .slo-layer-name {
+        flex: 1;
+        min-width: 0;
+        padding: 4px 0;
+        border: 0;
+        background: none;
+        color: inherit;
+        text-align: left;
+        font: inherit;
         cursor: pointer;
+    }
+
+    .slo-layer-action {
+        min-width: 30px;
+        min-height: 30px;
+    }
+
+    .slo-layer-editor {
+        padding: 6px 0 12px 12px;
+    }
+
+    .slo-add-layer {
+        gap: 8px;
+        margin-top: 8px;
+    }
+
+    .slo-add-layer select {
+        flex: 1;
+        min-width: 0;
+        min-height: 30px;
+        color: inherit;
+        color-scheme: dark;
+        font: inherit;
+    }
+
+    .slo-add-layer button {
+        min-height: 30px;
     }
 
     .slo-settings label {
         display: flex;
         align-items: center;
-        gap: 6px;
-        margin-top: 4px;
+        gap: 8px;
+        padding-block: 6px;
     }
 
     :global(.slo-picker) {

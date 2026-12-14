@@ -1,120 +1,101 @@
 <svelte:window on:mousedown|capture={pressMouse} on:mouseup|capture={releaseMouse} />
 
 <section class="slo-editor" bind:this={editor}>
-    <button
-        type="button"
-        class="slo-editor-toggle"
-        aria-expanded={expanded}
-        on:click={() => (expanded = !expanded)}
-    >
-        <span class="slo-editor-chevron" class:slo-editor-open={expanded}>▸</span>
-        Thresholds
-    </button>
-    {#if expanded}
-        {#each groups as group (group.pattern)}
-            <div class="slo-editor-group" data-pattern={group.pattern}>
-                <div class="slo-editor-heading">
-                    <span>{group.label}</span>
-                    <input
-                        type="color"
-                        class="slo-editor-color"
-                        value={group.set.color}
-                        aria-label="{group.label} colour"
-                        title="Pattern colour"
-                        on:input={event => previewColor(group, event.currentTarget.value)}
-                        on:change={event => saveColor(group, event.currentTarget.value)}
-                    />
-                </div>
-                {#each group.rows as row, i (row.from)}
-                    <div class="slo-editor-row" data-from={row.from}>
-                        {#if group.units}
-                            {@const units = group.units}
-                            <label class="slo-editor-value">
-                                above
-                                <input
-                                    type="number"
-                                    class="slo-editor-number"
-                                    step={units.step}
-                                    value={row.value}
-                                    aria-label="{group.label} threshold in {units.suffix}"
-                                    on:keydown={event => {
-                                        if (event.key === 'Enter') {
-                                            const input = event.currentTarget;
-                                            void commit(group.pattern, row.from, input, input);
-                                        }
-                                    }}
-                                    on:blur={event =>
-                                        commitOnBlur(
-                                            group.pattern,
-                                            row,
-                                            event.currentTarget,
-                                            event.relatedTarget,
-                                        )}
-                                    on:wheel={event => event.currentTarget.blur()}
-                                />
-                                {units.suffix}
-                            </label>
-                        {:else}
-                            <span class="slo-editor-category">{row.name}</span>
-                        {/if}
-                        <label class="slo-editor-value slo-editor-density">
-                            <input
-                                type="number"
-                                class="slo-editor-number slo-editor-cells"
-                                min="0"
-                                max="64"
-                                step="1"
-                                value={densityToCells(row.density)}
-                                aria-label="{group.label} density in sixty-fourths, {row.name}"
-                                title="Cells drawn of every 64"
-                                on:change={event => saveDensity(group, i, event.currentTarget)}
-                                on:wheel={event => event.currentTarget.blur()}
-                            />
-                            /64
-                        </label>
-                        <canvas
-                            class="slo-editor-swatch"
-                            aria-hidden="true"
-                            use:ditherCanvas={{ densities: [row.density], color: group.set.color }}
-                        ></canvas>
-                        {#if group.units}
-                            <button
-                                type="button"
-                                class="slo-editor-remove"
-                                disabled={group.rows.length <= 1}
-                                aria-label="Remove threshold {row.name}"
-                                title="Remove threshold"
-                                on:click={() => removeThreshold(group, i)}
-                            >
-                                ×
-                            </button>
-                        {/if}
-                    </div>
-                {/each}
+    <div class="slo-editor-group">
+        <div class="slo-editor-heading">
+            <span>Thresholds</span>
+            <input
+                type="color"
+                class="slo-editor-color"
+                value={group.set.color}
+                aria-label="{group.label} colour"
+                title="Pattern colour"
+                on:input={event => previewColor(event.currentTarget.value)}
+                on:change={event => saveColor(event.currentTarget.value)}
+            />
+        </div>
+        {#each group.rows as row, i (row.from)}
+            <div class="slo-editor-row" data-from={row.from}>
                 {#if group.units}
                     {@const units = group.units}
+                    <label class="slo-editor-value">
+                        above
+                        <input
+                            type="number"
+                            class="slo-editor-number"
+                            step={units.step}
+                            value={row.value}
+                            aria-label="{group.label} threshold in {units.suffix}"
+                            on:keydown={event => {
+                                if (event.key === 'Enter') {
+                                    const input = event.currentTarget;
+                                    void commit(row.from, input, input);
+                                }
+                            }}
+                            on:blur={event =>
+                                commitOnBlur(row, event.currentTarget, event.relatedTarget)}
+                            on:wheel={event => event.currentTarget.blur()}
+                        />
+                        {units.suffix}
+                    </label>
+                {:else}
+                    <span class="slo-editor-category">{row.name}</span>
+                {/if}
+                <label class="slo-editor-value slo-editor-density">
+                    <input
+                        type="number"
+                        class="slo-editor-number slo-editor-cells"
+                        min="0"
+                        max="64"
+                        step="1"
+                        value={densityToCells(row.density)}
+                        aria-label="{group.label} density in sixty-fourths, {row.name}"
+                        title="Cells drawn of every 64"
+                        on:change={event => saveDensity(i, event.currentTarget)}
+                        on:wheel={event => event.currentTarget.blur()}
+                    />
+                    /64
+                </label>
+                <canvas
+                    class="slo-editor-swatch"
+                    aria-hidden="true"
+                    use:ditherCanvas={{ densities: [row.density], color: group.set.color }}
+                ></canvas>
+                {#if group.units}
                     <button
                         type="button"
-                        class="slo-editor-button"
-                        disabled={!units.canAdd}
-                        on:click={() => addThreshold(group, units)}
+                        class="slo-editor-remove"
+                        disabled={group.rows.length <= 1}
+                        aria-label="Remove threshold {row.name}"
+                        title="Remove threshold"
+                        on:click={() => removeThreshold(i)}
                     >
-                        Add threshold
+                        ×
                     </button>
                 {/if}
             </div>
         {/each}
-        <button type="button" class="slo-editor-button slo-editor-reset" on:click={resetToDefaults}>
-            Reset to defaults
-        </button>
-    {/if}
+        {#if group.units}
+            {@const units = group.units}
+            <button
+                type="button"
+                class="slo-editor-button"
+                disabled={!units.canAdd}
+                on:click={() => addThreshold(units)}
+            >
+                Add threshold
+            </button>
+        {/if}
+    </div>
+    <button type="button" class="slo-editor-button slo-editor-reset" on:click={resetToDefaults}>
+        Reset to defaults
+    </button>
 </section>
 
 <script lang="ts">
     import { t } from '@windy/trans';
     import { createEventDispatcher, tick } from 'svelte';
 
-    import { patternsOf } from './catalogue';
     import { ditherCanvas } from './ditherCanvas';
     import {
         cellsToDensity,
@@ -132,27 +113,18 @@
     } from './thresholds';
 
     import type { Metric } from '@windy/Metric';
-    import type { CatalogueEntry, Pattern } from './catalogue';
+    import type { CatalogueEntry } from './catalogue';
     import type { PatternOverride } from './settings';
-    import type {
-        DitherSets,
-        PatternId,
-        PatternSet,
-        Threshold,
-        UnitConversion,
-    } from './thresholds';
+    import type { PatternSet, Threshold, UnitConversion } from './thresholds';
 
     export let entry: CatalogueEntry;
-    export let sets: DitherSets;
+    export let pattern: PatternSet;
     // Bumped when the user changes units, so that the rows are shown in the new unit.
     export let unitsRevision: number;
-    // Only the initial state; the toggle owns it afterwards.
-    export let collapsed: boolean;
 
-    // The parent owns the state: it answers every event with new `sets`.
     const dispatch = createEventDispatcher<{
-        preview: DitherSets;
-        save: { pattern: PatternId; override: PatternOverride };
+        preview: PatternSet;
+        save: PatternOverride;
         reset: void;
     }>();
 
@@ -164,7 +136,6 @@
     }
 
     interface Group {
-        pattern: PatternId;
         label: string;
         set: PatternSet;
         units: Units | null; // null for categorical patterns, whose rows are fixed
@@ -180,14 +151,13 @@
         density: number;
     }
 
-    let expanded = !collapsed;
     let editor: HTMLElement;
     // Whether the primary button, the one that clicks, is down after a press inside the editor.
     let pressedInside = false;
     // The commit of a value whose input lost the focus to that press, see `commitOnBlur`.
     let held: { commit: () => void; revert: () => void } | null = null;
 
-    $: groups = editorGroups(entry, sets, unitsRevision);
+    $: group = editorGroup(entry, pattern, unitsRevision);
 
     // Only a value the user settles on is committed, on Enter or when the input loses focus: a
     // value equal to another row's replaces that row, and Chrome fires `change` on every arrow-key
@@ -197,18 +167,13 @@
     // Committing moves rows. When a mouse press inside the editor takes the focus, the commit waits
     // until the press's click has been dispatched: rows moving between mousedown and mouseup would
     // send the click to neither control, and waiting lets the click act on the rows the user saw.
-    function commitOnBlur(
-        pattern: PatternId,
-        row: Row,
-        input: HTMLInputElement,
-        next: EventTarget | null,
-    ) {
+    function commitOnBlur(row: Row, input: HTMLInputElement, next: EventTarget | null) {
         if (!pressedInside) {
-            void commit(pattern, row.from, input, next);
+            void commit(row.from, input, next);
             return;
         }
         held = {
-            commit: () => void commit(pattern, row.from, input, document.activeElement),
+            commit: () => void commit(row.from, input, document.activeElement),
             revert: () => {
                 input.value = String(row.value);
             },
@@ -217,7 +182,9 @@
 
     function pressMouse(event: MouseEvent) {
         pressedInside =
-            event.button === 0 && event.target instanceof Node && editor.contains(event.target);
+            event.button === 0 &&
+            event.target instanceof Node &&
+            editor?.contains(event.target) === true;
     }
 
     // Browsers dispatch the click in the same task as its mouseup, so a timeout runs after it.
@@ -234,21 +201,14 @@
     // A committed value is a new key, so its row is rendered anew in its sorted place, and the rows
     // that showed the same value are dropped. The focus, or the control it was moving to, would go
     // with them, so it moves to the same control of the new row.
-    async function commit(
-        pattern: PatternId,
-        from: number,
-        input: HTMLInputElement,
-        focused: EventTarget | null,
-    ) {
-        const committed = commitValue(pattern, from, input);
+    async function commit(from: number, input: HTMLInputElement, focused: EventTarget | null) {
+        const committed = commitValue(from, input);
         if (committed === null || !(focused instanceof HTMLElement)) {
             return;
         }
         await tick();
         const oldRow = focused.isConnected ? null : focused.closest('.slo-editor-row');
-        const newRow = editor.querySelector(
-            `[data-pattern="${pattern}"] [data-from="${committed}"]`,
-        );
+        const newRow = editor?.querySelector(`[data-from="${committed}"]`);
         if (oldRow && newRow) {
             rowControls(newRow)[rowControls(oldRow).indexOf(focused)]?.focus();
         }
@@ -257,10 +217,9 @@
     // Returns the committed threshold in base units, or null when the value didn't change or the
     // row no longer exists: the click that held the commit back removed it, or the commit itself
     // replaced it (the browser then sends a blur from the removed input, whose `from` is stale).
-    function commitValue(pattern: PatternId, from: number, input: HTMLInputElement): number | null {
-        const group = groups.find(g => g.pattern === pattern);
-        const index = group?.set.thresholds.findIndex(th => th.from === from) ?? -1;
-        if (!group?.units || index < 0) {
+    function commitValue(from: number, input: HTMLInputElement): number | null {
+        const index = group.set.thresholds.findIndex(th => th.from === from);
+        if (!group.units || index < 0) {
             return null;
         }
         const { conversion } = group.units;
@@ -275,7 +234,7 @@
             input.value = String(shown);
             return null;
         }
-        save(pattern, {
+        dispatch('save', {
             thresholds: withThresholdValue(group.set.thresholds, index, display, conversion),
         });
         return toBase(conversion, display);
@@ -289,18 +248,18 @@
         dispatch('reset');
     }
 
-    function addThreshold(group: Group, units: Units) {
-        save(group.pattern, {
+    function addThreshold(units: Units) {
+        dispatch('save', {
             thresholds: withAddedThreshold(group.set.thresholds, units.conversion),
         });
     }
 
-    function removeThreshold(group: Group, index: number) {
-        save(group.pattern, { thresholds: withoutThreshold(group.set.thresholds, index) });
+    function removeThreshold(index: number) {
+        dispatch('save', { thresholds: withoutThreshold(group.set.thresholds, index) });
     }
 
     // A density doesn't move rows, so unlike a threshold it can be saved on every `change`.
-    function saveDensity(group: Group, index: number, input: HTMLInputElement) {
+    function saveDensity(index: number, input: HTMLInputElement) {
         const shown = densityToCells(group.rows[index].density);
         const density = cellsToDensity(input.valueAsNumber);
         // Svelte leaves the input alone when the row's cell count doesn't change, so an emptied
@@ -310,42 +269,26 @@
             return;
         }
         const thresholds = withDensity(group.set.thresholds, index, density);
-        save(
-            group.pattern,
+        dispatch(
+            'save',
             group.units ? { thresholds } : { densities: thresholds.map(th => th.density) },
         );
     }
 
-    function previewColor(group: Group, color: string) {
-        dispatch('preview', withPattern(sets, group.pattern, { ...group.set, color }));
+    function previewColor(color: string) {
+        dispatch('preview', { ...group.set, color });
     }
 
-    function saveColor(group: Group, color: string) {
-        save(group.pattern, { color });
+    function saveColor(color: string) {
+        dispatch('save', { color });
     }
 
-    function save(pattern: PatternId, override: PatternOverride) {
-        dispatch('save', { pattern, override });
-    }
-
-    function withPattern(current: DitherSets, pattern: PatternId, set: PatternSet): DitherSets {
-        if (pattern === 'primary') {
-            return { ...current, primary: set };
-        }
-        return current.kind === 'cloudRain' ? { ...current, secondary: set } : current;
-    }
-
-    // The revision is unused, but passing it makes Svelte recompute the rows on unit changes.
-    function editorGroups(
-        current: CatalogueEntry,
-        patterns: DitherSets,
+    // The revision makes Svelte recompute rows on unit changes.
+    function editorGroup(
+        { name: label, source }: CatalogueEntry,
+        set: PatternSet,
         _revision: number,
-    ): Group[] {
-        return patternsOf(current, patterns).map(editorGroup);
-    }
-
-    function editorGroup({ pattern, source, set }: Pattern): Group {
-        const { label } = source;
+    ): Group {
         if ('categories' in source) {
             const categoryRows = set.thresholds.map(({ from, density }, i) => ({
                 from,
@@ -353,14 +296,14 @@
                 value: null,
                 density,
             }));
-            return { pattern, label, set, units: null, rows: categoryRows };
+            return { label, set, units: null, rows: categoryRows };
         }
         const units = unitsOf(source.metric, set.thresholds);
         const rows = set.thresholds.map(({ from, density }) => {
             const value = toDisplay(units.conversion, from);
             return { from, name: `above ${value} ${units.suffix}`, value, density };
         });
-        return { pattern, label, set, units, rows };
+        return { label, set, units, rows };
     }
 
     function unitsOf(metric: Metric, thresholds: ReadonlyArray<Threshold>): Units {
@@ -383,29 +326,6 @@
     .slo-editor {
         font-size: 11px;
         color-scheme: dark;
-    }
-
-    .slo-editor-toggle {
-        display: flex;
-        align-items: center;
-        gap: 4px;
-        padding: 2px 0;
-        border: none;
-        background: none;
-        color: inherit;
-        font: inherit;
-        font-size: 12px;
-        cursor: pointer;
-        opacity: 0.8;
-    }
-
-    .slo-editor-chevron {
-        display: inline-block;
-        transition: transform 0.15s;
-    }
-
-    .slo-editor-open {
-        transform: rotate(90deg);
     }
 
     .slo-editor-group {

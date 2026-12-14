@@ -1,5 +1,5 @@
 import { sortedUniqueByFrom } from './thresholds';
-import type { DitherSets, PatternSet } from './thresholds';
+import type { PatternSet } from './thresholds';
 import type { ShaderDefine } from '@windy/d.ts.files/shaders.d';
 import type { FullRenderParameters } from '@windy/interfaces.d';
 
@@ -14,11 +14,6 @@ export type NoDataRule = 'alpha' | 'blue';
 // The base-unit values a passthrough tile's lowest and highest level stand for. Values outside
 // clamp to them.
 export type ValueRange = readonly [number, number];
-
-export interface PatternRanges {
-    primary: ValueRange;
-    secondary: ValueRange;
-}
 
 // The highest level of a passthrough tile's 8-bit value channel.
 export const MAX_LEVEL = 255;
@@ -58,24 +53,12 @@ export function pickerParams(
     return { ...params, PNGtransparency: noData === 'alpha', JPGtransparency: noData === 'blue' };
 }
 
-export function patternRanges(sets: DitherSets): PatternRanges {
-    return {
-        primary: passthroughRange(sets.primary),
-        secondary: passthroughRange(sets.kind === 'cloudRain' ? sets.secondary : undefined),
-    };
-}
-
-// Sets with the same key can be drawn from the same preprocessed tiles.
-export function rangesKey({ primary, secondary }: PatternRanges): string {
-    return `${primary.join()}|${secondary.join()}`;
-}
-
 // A pattern only tells apart the bands between its thresholds, so the 8-bit levels are spent from
 // its lowest to its highest threshold, with one level to spare at each end: a value below the
 // lowest threshold clamps to the level below it and one above the highest threshold to the level
 // above it, and both stay on their side.
-export function passthroughRange(set: PatternSet | undefined): ValueRange {
-    const froms = sortedUniqueByFrom(set?.thresholds ?? []).map(({ from }) => from);
+export function passthroughRange(set: PatternSet): ValueRange {
+    const froms = sortedUniqueByFrom(set.thresholds).map(({ from }) => from);
     const lowest = froms.at(0);
     const highest = froms.at(-1);
     if (lowest === undefined || highest === undefined) {

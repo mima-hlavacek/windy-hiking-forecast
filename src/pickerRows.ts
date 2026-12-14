@@ -1,5 +1,5 @@
 export interface PickerRow {
-    id: 'base' | 'dithered' | 'wind';
+    id: string;
     label: string;
     value: string;
 }
@@ -7,7 +7,7 @@ export interface PickerRow {
 export function createPickerRows(container: HTMLElement): (rows: PickerRow[]) => void {
     // Touch events keep their original target for the whole gesture. Removing that target
     // would keep later movement and release events from reaching Leaflet's document listeners.
-    const slots = (['base', 'dithered', 'wind'] as const).map(id => {
+    function appendSlot() {
         const row = document.createElement('div');
         row.className = 'slo-picker-row';
         row.hidden = true;
@@ -15,12 +15,17 @@ export function createPickerRows(container: HTMLElement): (rows: PickerRow[]) =>
         const value = textSpan('slo-picker-value');
         row.append(label, value);
         container.append(row);
-        return { id, row, label, value };
-    });
+        return { row, label, value };
+    }
+
+    const slots = [appendSlot(), appendSlot(), appendSlot()];
 
     return rows => {
-        for (const slot of slots) {
-            const data = rows.find(row => row.id === slot.id);
+        while (slots.length < rows.length) {
+            slots.push(appendSlot());
+        }
+        for (const [index, slot] of slots.entries()) {
+            const data = rows[index];
             slot.row.hidden = !data;
             slot.label.textContent = data?.label ?? '';
             slot.value.textContent = data?.value ?? '';

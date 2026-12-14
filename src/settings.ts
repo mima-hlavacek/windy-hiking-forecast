@@ -1,229 +1,207 @@
 import { MAX_THRESHOLDS, sortedUniqueByFrom } from './thresholds';
 import type { CatalogueEntry, OverlayId } from './catalogue';
 import type { LayerSource, LevelId, ProductId } from './layerSource';
-import type { DitherKind, DitherSets, PatternId, PatternSet, Threshold } from './thresholds';
+import type { PatternSet, Threshold } from './thresholds';
 
 export interface PatternOverride {
-    color?: string; // '#rrggbb'
-    thresholds?: Threshold[]; // scalar and cloudRain
-    densities?: number[]; // categorical, aligned with the category table
+    color?: string;
+    thresholds?: Threshold[];
+    densities?: number[];
 }
 
-// The model and level chosen for a dithered overlay.
-export type SourceOverride = LayerSource;
-
-export interface OverlayOverride {
-    primary?: PatternOverride;
-    secondary?: PatternOverride;
-    // Present only while the overlay is unlocked from the base layer's model and level.
-    source?: SourceOverride;
+export interface SavedLayer {
+    overlay: OverlayId;
+    pattern?: PatternOverride;
+    source?: LayerSource;
 }
 
 export interface StoredSettings {
-    version: 1;
-    selected: OverlayId;
+    version: 2;
+    stack: string[];
+    idToLayer: Record<string, SavedLayer>;
     baseOverlay?: OverlayId;
-    rememberSecondLayer: boolean;
+    rememberStack: boolean;
     rememberBaseLayer: boolean;
-    overrides: Partial<Record<OverlayId, OverlayOverride>>;
 }
 
-// What stored overrides are checked against: the catalogue entry of an offered overlay, or
-// undefined for overlays the catalogue doesn't offer.
 export type EntryLookup = (
     overlay: string,
-) => Pick<CatalogueEntry, 'defaults' | 'providers'> | undefined;
+) => Pick<CatalogueEntry, 'defaults' | 'source' | 'providers'> | undefined;
 
 export const SETTINGS_KEY = 'windy-plugin-second-layer-overlay:settings';
 
-export const DEFAULT_SELECTED: OverlayId = 'clouds';
-
+const DEFAULT_STACK = ['rain', 'clouds'] as const;
+const LAYER_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]*$/;
 const COLOR_PATTERN = /^#[0-9a-f]{6}$/i;
 
-// Stored settings are only trusted field by field: an unusable field falls back to its default
-// with a warning and leaves its siblings intact, so one bad value doesn't reset everything.
-// `levels` are Windy's levels; whether a model offers one is decided when drawing.
+// A bad preference or layer does not invalidate the other stored fields.
 export function parseSettings(
     raw: unknown,
     entryFor: EntryLookup,
     levels: ReadonlyArray<LevelId>,
     isBaseOverlay: (overlay: string) => boolean,
+    fallbackOverlay?: OverlayId,
 ): StoredSettings {
-    if (!isRecord(raw) || raw.version !== 1) {
+    const defaults = Object.fromEntries(
+        defaultStack(entryFor, fallbackOverlay).map(overlay => [overlay, { overlay }]),
+    );
+    const preferences = { rememberStack: true, rememberBaseLayer: true };
+    if (!isRecord(raw) || raw.version !== 2) {
         if (raw !== null) {
             warn('settings', raw);
         }
-        return {
-            version: 1,
-            selected: DEFAULT_SELECTED,
-            overrides: {},
-            rememberSecondLayer: true,
-            rememberBaseLayer: true,
-        };
+        return { version: 2, idToLayer: defaults, stack: Object.keys(defaults), ...preferences };
     }
-    const selected = field(raw, 'selected', 'settings', value =>
-        typeof value === 'string' && entryFor(value) ? (value as OverlayId) : undefined,
-    );
-    const overrides = field(raw, 'overrides', 'settings', (value, at) =>
-        isRecord(value) ? parseOverrides(value, entryFor, levels, at) : undefined,
-    );
-    const baseOverlay = field(raw, 'baseOverlay', 'settings', value =>
-        typeof value === 'string' && isBaseOverlay(value) ? (value as OverlayId) : undefined,
-    );
+
+    const { stack, idToLayer } = readStack(raw, defaults, entryFor, levels);
     const booleanField = (key: string) =>
         field(raw, key, 'settings', value => (typeof value === 'boolean' ? value : undefined)) ??
         true;
     return definedOnly({
-        version: 1 as const,
-        selected: selected ?? DEFAULT_SELECTED,
-        baseOverlay,
-        rememberSecondLayer: booleanField('rememberSecondLayer'),
+        version: 2,
+        stack,
+        idToLayer,
+        baseOverlay: field(raw, 'baseOverlay', 'settings', value =>
+            typeof value === 'string' && isBaseOverlay(value) ? (value as OverlayId) : undefined,
+        ),
+        rememberStack: booleanField('rememberStack'),
         rememberBaseLayer: booleanField('rememberBaseLayer'),
-        overrides: overrides ?? {},
     });
 }
 
-export function startupLayers(settings: StoredSettings): {
-    selected: OverlayId;
-    baseOverlay: OverlayId | undefined;
-} {
+export function startupLayers(
+    settings: StoredSettings,
+    fallbackOverlay?: OverlayId,
+): { stack: string[]; baseOverlay?: OverlayId } {
     return {
-        selected: settings.rememberSecondLayer ? settings.selected : DEFAULT_SELECTED,
+        stack: settings.rememberStack
+            ? settings.stack
+            : defaultStack(overlay => Object.hasOwn(settings.idToLayer, overlay), fallbackOverlay),
         baseOverlay: settings.rememberBaseLayer ? settings.baseOverlay : undefined,
     };
 }
 
-// Returns fresh objects, so editing the result never changes the defaults.
-export function resolveSets(
-    defaults: DitherSets,
-    override: OverlayOverride | undefined,
-): DitherSets {
-    const primary = resolvePattern(defaults.kind, defaults.primary, override?.primary);
-    if (defaults.kind === 'cloudRain') {
-        const secondary = resolvePattern(defaults.kind, defaults.secondary, override?.secondary);
-        return { kind: defaults.kind, primary, secondary };
+// A removed layer can be added back with its settings. Multiple active copies each own their edits.
+export function withAddedLayer(settings: StoredSettings, overlay: OverlayId): StoredSettings {
+    const { stack, idToLayer } = settings;
+    const savedId = Object.keys(idToLayer).find(
+        candidate => idToLayer[candidate].overlay === overlay && !stack.includes(candidate),
+    );
+    if (savedId) {
+        return { ...settings, stack: [...stack, savedId] };
     }
-    return { kind: defaults.kind, primary };
-}
 
-export function withOverride(
-    settings: StoredSettings,
-    overlay: OverlayId,
-    pattern: PatternId,
-    patch: PatternOverride,
-): StoredSettings {
-    const current = settings.overrides[overlay];
-    const merged = { ...current, [pattern]: { ...current?.[pattern], ...patch } };
-    return { ...settings, overrides: { ...settings.overrides, [overlay]: merged } };
-}
-
-// The editor's "Reset to defaults": drops the overlay's pattern overrides. Its model and level have
-// their own controls, so they stay.
-export function withoutOverrides(settings: StoredSettings, overlay: OverlayId): StoredSettings {
-    const source = settings.overrides[overlay]?.source;
-    return withOverlayOverride(settings, overlay, source ? { source } : {});
-}
-
-// An undefined source locks the overlay to the base layer's model and level.
-export function withSource(
-    settings: StoredSettings,
-    overlay: OverlayId,
-    source: SourceOverride | undefined,
-): StoredSettings {
-    const override: OverlayOverride = { ...settings.overrides[overlay], source };
-    if (!source) {
-        delete override.source;
+    let id: string = overlay;
+    for (let copy = 2; Object.hasOwn(idToLayer, id); copy++) {
+        id = `${overlay}-${copy}`;
     }
-    return withOverlayOverride(settings, overlay, override);
+    return {
+        ...settings,
+        stack: [...stack, id],
+        idToLayer: { ...idToLayer, [id]: { overlay } },
+    };
 }
 
-export function withSelected(settings: StoredSettings, overlay: OverlayId): StoredSettings {
-    return { ...settings, selected: overlay };
-}
-
-// An overlay left without overrides is dropped, so storage doesn't collect empty entries.
-function withOverlayOverride(
+export function withLayer(
     settings: StoredSettings,
-    overlay: OverlayId,
-    override: OverlayOverride,
+    id: string,
+    patch: Partial<Omit<SavedLayer, 'overlay'>>,
 ): StoredSettings {
-    const overrides = { ...settings.overrides, [overlay]: override };
-    if (Object.keys(override).length === 0) {
-        delete overrides[overlay];
-    }
-    return { ...settings, overrides };
+    return {
+        ...settings,
+        idToLayer: {
+            ...settings.idToLayer,
+            [id]: definedOnly({ ...settings.idToLayer[id], ...patch }),
+        },
+    };
 }
 
-function resolvePattern(
-    kind: DitherKind,
-    defaults: PatternSet,
+export function resolvePattern(
+    entry: Pick<CatalogueEntry, 'defaults' | 'source'>,
     override: PatternOverride | undefined,
 ): PatternSet {
+    const { defaults, source } = entry;
     const color = override?.color ?? defaults.color;
-    if (kind !== 'categorical') {
-        const own = override?.thresholds ?? defaults.thresholds;
-        return { thresholds: sortedUniqueByFrom(own.map(threshold => ({ ...threshold }))), color };
-    }
-    const densities = override?.densities;
-    const categories = defaults.thresholds.map(({ from, density }, i) => ({
-        from,
-        density: densities?.[i] ?? density,
-    }));
-    return { thresholds: sortedUniqueByFrom(categories), color };
+    const thresholds =
+        'categories' in source
+            ? defaults.thresholds.map(({ from, density }, index) => ({
+                  from,
+                  density: override?.densities?.[index] ?? density,
+              }))
+            : (override?.thresholds ?? defaults.thresholds).map(threshold => ({ ...threshold }));
+    return { color, thresholds: sortedUniqueByFrom(thresholds) };
 }
 
-// Overrides of overlays the catalogue doesn't offer are dropped: nothing can validate them.
-// Overrides and pattern overrides left without a valid field are dropped too, so that saving the
-// settings doesn't write them back as empty objects.
-function parseOverrides(
+function readStack(
     raw: Record<string, unknown>,
+    defaults: StoredSettings['idToLayer'],
     entryFor: EntryLookup,
     levels: ReadonlyArray<LevelId>,
-    path: string,
-): StoredSettings['overrides'] {
-    return Object.fromEntries(
-        Object.keys(raw).flatMap(overlay => {
-            const entry = entryFor(overlay);
-            const override = nonEmpty(
-                field(raw, overlay, path, (value, at) =>
-                    entry && isRecord(value)
-                        ? parseOverlayOverride(value, entry.defaults, entry.providers, levels, at)
-                        : undefined,
-                ),
-            );
-            return override ? [[overlay, override] as const] : [];
-        }),
+): Pick<StoredSettings, 'stack' | 'idToLayer'> {
+    const savedLayers = field(raw, 'idToLayer', 'settings', value =>
+        isRecord(value) ? value : undefined,
     );
+    const idToLayer = { ...defaults };
+    for (const [id, value] of Object.entries(savedLayers ?? {})) {
+        const layer =
+            LAYER_ID_PATTERN.test(id) && isRecord(value)
+                ? parseLayer(value, `settings.idToLayer.${id}`, entryFor, levels)
+                : undefined;
+        if (layer && (!Object.hasOwn(defaults, id) || layer.overlay === id)) {
+            idToLayer[id] = layer;
+        } else {
+            warn(`settings.idToLayer.${id}`, value);
+        }
+    }
+
+    const stack = field(raw, 'stack', 'settings', value => {
+        if (!Array.isArray(value)) {
+            return undefined;
+        }
+        const ids = value.filter(
+            (id): id is string => typeof id === 'string' && Object.hasOwn(idToLayer, id),
+        );
+        return value.length === 0 || ids.length > 0 ? [...new Set(ids)] : undefined;
+    });
+    return { stack: stack ?? Object.keys(defaults), idToLayer };
 }
 
-function parseOverlayOverride(
+function defaultStack(
+    available: (overlay: OverlayId) => unknown,
+    fallback?: OverlayId,
+): OverlayId[] {
+    const stack: OverlayId[] = DEFAULT_STACK.filter(overlay => available(overlay));
+    return stack.length || !fallback ? stack : [fallback];
+}
+
+function parseLayer(
     raw: Record<string, unknown>,
-    defaults: DitherSets,
-    providers: ReadonlyArray<ProductId>,
-    levels: ReadonlyArray<LevelId>,
     path: string,
-): OverlayOverride {
-    const { kind } = defaults;
-    const categoryCount = defaults.primary.thresholds.length;
-    const parsePattern = (value: unknown, at: string) =>
-        isRecord(value) ? parsePatternOverride(value, kind, categoryCount, at) : undefined;
+    entryFor: EntryLookup,
+    levels: ReadonlyArray<LevelId>,
+): SavedLayer | undefined {
+    const { overlay } = raw;
+    const entry = typeof overlay === 'string' ? entryFor(overlay) : undefined;
+    if (!entry) {
+        return undefined;
+    }
+    const categoryCount = 'categories' in entry.source ? entry.source.categories.length : undefined;
     return definedOnly({
-        primary: nonEmpty(field(raw, 'primary', path, parsePattern)),
-        secondary: nonEmpty(
-            field(raw, 'secondary', path, (value, at) =>
-                kind === 'cloudRain' ? parsePattern(value, at) : undefined,
+        overlay: overlay as OverlayId,
+        pattern: nonEmpty(
+            field(raw, 'pattern', path, (value, at) =>
+                isRecord(value) ? parsePatternOverride(value, categoryCount, at) : undefined,
             ),
         ),
-        source: field(raw, 'source', path, value => parseSource(value, providers, levels)),
+        source: field(raw, 'source', path, value => parseSource(value, entry.providers, levels)),
     });
 }
 
-// A model that doesn't offer the overlay can't draw it, so it drops the whole source.
 function parseSource(
     value: unknown,
     providers: ReadonlyArray<ProductId>,
     levels: ReadonlyArray<LevelId>,
-): SourceOverride | undefined {
+): LayerSource | undefined {
     if (!isRecord(value)) {
         return undefined;
     }
@@ -234,8 +212,7 @@ function parseSource(
 
 function parsePatternOverride(
     raw: Record<string, unknown>,
-    kind: DitherKind,
-    categoryCount: number,
+    categoryCount: number | undefined,
     path: string,
 ): PatternOverride {
     return definedOnly({
@@ -243,12 +220,14 @@ function parsePatternOverride(
             typeof value === 'string' && COLOR_PATTERN.test(value) ? value : undefined,
         ),
         thresholds: field(raw, 'thresholds', path, value =>
-            kind !== 'categorical' && isThresholdList(value)
+            categoryCount === undefined && isThresholdList(value)
                 ? value.map(({ from, density }) => ({ from, density }))
                 : undefined,
         ),
         densities: field(raw, 'densities', path, value =>
-            kind === 'categorical' && isDensityList(value, categoryCount) ? [...value] : undefined,
+            categoryCount !== undefined && isDensityList(value, categoryCount)
+                ? [...value]
+                : undefined,
         ),
     });
 }

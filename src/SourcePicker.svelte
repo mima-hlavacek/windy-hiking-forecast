@@ -1,24 +1,35 @@
 <div class="slo-source">
-    <label class="slo-source-row">
-        <span class="slo-source-label">Model</span>
+    <select
+        class="slo-source-select slo-source-model"
+        value={source.product}
+        disabled={locked}
+        aria-label="Model for {entry.name}"
+        title={modelLabel(source.product)}
+        on:change={event => choose(event.currentTarget.value, source.level)}
+    >
+        {#each models as product (product)}
+            <option value={product}>{modelLabel(product)}</option>
+        {/each}
+    </select>
+    {#if entry.hasLevels}
         <select
-            class="slo-source-select"
-            value={source.product}
+            class="slo-source-select slo-source-altitude"
+            value={source.level}
             disabled={locked}
-            title="Model of the dithered layer"
-            on:change={event => choose(event.currentTarget.value, source.level)}
+            aria-label="Altitude for {entry.name}"
+            title={levelLabel(source.level)}
+            on:change={event => choose(source.product, event.currentTarget.value)}
         >
-            {#each models as product (product)}
-                <option value={product}>{modelLabel(product)}</option>
+            {#each levels as level (level)}
+                <option value={level}>{shortLevelLabel(level)}</option>
             {/each}
         </select>
-    </label>
+    {/if}
     <button
         type="button"
         class="slo-source-lock"
-        class:slo-source-lock-both={entry.hasLevels}
         aria-pressed={locked}
-        aria-label="Follow the base layer's model and level"
+        aria-label="Follow Windy's model and level for {entry.name}"
         title={locked
             ? "Following the base layer's model and level. Click to choose them here."
             : "Model and level chosen here. Click to follow the base layer's again."}
@@ -34,28 +45,18 @@
             />
         </svg>
     </button>
-    {#if entry.hasLevels}
-        <label class="slo-source-row">
-            <span class="slo-source-label">Level</span>
-            <select
-                class="slo-source-select"
-                value={source.level}
-                disabled={locked}
-                title="Level of the dithered layer"
-                on:change={event => choose(source.product, event.currentTarget.value)}
-            >
-                {#each levels as level (level)}
-                    <option value={level}>{levelLabel(level)}</option>
-                {/each}
-            </select>
-        </label>
-    {/if}
 </div>
 
 <script lang="ts">
     import { createEventDispatcher } from 'svelte';
 
-    import { levelChoices, levelLabel, modelChoices, modelLabel } from './catalogue';
+    import {
+        levelChoices,
+        levelLabel,
+        modelChoices,
+        modelLabel,
+        shortLevelLabel,
+    } from './catalogue';
 
     import type { CatalogueEntry } from './catalogue';
     import type { LayerSource, LevelId, ProductId } from './layerSource';
@@ -83,29 +84,25 @@
 </script>
 
 <style lang="less">
-    /* One row per select, so that Windy's long level labels ("850hPa 1500m 5000ft") fit the
-       narrow pane; the lock spans both rows, as it governs both. */
     .slo-source {
-        display: grid;
-        grid-template-columns: auto minmax(0, 1fr) auto;
+        display: flex;
         align-items: center;
-        gap: 3px 6px;
-        margin-bottom: 6px;
+        gap: 4px;
         font-size: 11px;
     }
 
-    .slo-source-row {
-        display: contents;
+    .slo-source-model {
+        flex: 0 1 11em;
     }
 
-    .slo-source-label {
-        opacity: 0.7;
+    .slo-source-altitude {
+        flex: 0 1 7.5em;
     }
 
     .slo-source-select {
         min-width: 0;
-        height: 20px;
-        padding: 0 2px;
+        height: 24px;
+        padding: 0 4px;
         border: 1px solid rgba(255, 255, 255, 0.25);
         border-radius: 3px;
         background: rgba(0, 0, 0, 0.25);
@@ -121,12 +118,12 @@
     }
 
     .slo-source-lock {
-        grid-column: 3;
         display: flex;
+        flex: none;
         align-items: center;
         justify-content: center;
-        width: 20px;
-        height: 20px;
+        width: 24px;
+        height: 24px;
         padding: 0;
         border: none;
         border-radius: 3px;
@@ -142,9 +139,5 @@
             width: 13px;
             height: 13px;
         }
-    }
-
-    .slo-source-lock-both {
-        grid-row: 1 / span 2;
     }
 </style>
