@@ -2,10 +2,10 @@ import type { ExternalPluginConfig } from '@windy/interfaces';
 
 const config: ExternalPluginConfig = {
     name: 'windy-plugin-second-layer-overlay',
-    version: '0.1.6',
+    version: '0.1.7',
     icon: '☰',
     title: 'Second Layer Overlay',
-    description: 'Draws a second weather layer as an overlay. Example: View clouds (which include precipitation) over temperature (which includes wind particles) to know whether to go for a hike or read a book.',
+    description: 'Draw a second  weather layer (or multiple weather layers) as an overlay. Example: View rain over clouds over temperature to have a complete overview whether to go outside or read a book.',
     author: 'Míma Hlaváček',
     repository: 'https://github.com/mima-hlavacek/windy-hiking-forecast',
     desktopUI: 'embedded',

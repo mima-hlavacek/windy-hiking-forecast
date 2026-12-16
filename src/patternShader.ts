@@ -1,6 +1,6 @@
 import { BAYER_8X8, ditherCellSize } from './bayer';
-import { MAX_LEVEL } from './passthrough';
-import { MAX_THRESHOLDS, sortedUniqueByFrom } from './thresholds';
+import { MAX_LEVEL, patternLookup } from './passthrough';
+import { patternColorAt } from './patternColors';
 import type { ValueRange } from './passthrough';
 import type { PatternSet } from './thresholds';
 
@@ -14,6 +14,10 @@ export interface PatternTile {
 export interface PatternDrawLayer {
     pattern: PatternSet;
     valueRange: ValueRange;
+    // Whether the gaps of its dither show the base map, rather than the layers below.
+    hidesBelow: boolean;
+    // Which end of the dither matrix it fills from, see `fillRank`.
+    fillsFromTop: boolean;
     tiles: PatternTile[];
 }
 
@@ -22,6 +26,8 @@ const MIN_DATA_WEIGHT = 0.5;
 const DATA_UNIT = 0;
 const COVERAGE_UNIT = 1;
 const BAYER_UNIT = 2;
+const LOOKUP_UNIT = 3;
+const LOOKUP_SIZE = MAX_LEVEL + 1;
 
 const vertexSource = `
 attribute vec2 a_position;
@@ -34,43 +40,30 @@ void main() {
     gl_Position = u_matrix * vec4(u_bounds.xy + a_position * u_bounds.zw, 0.0, 1.0);
 }`;
 
-// densityAt and valueAtLevel are the tested specifications for the threshold and decoding math.
+// patternLookup is the tested specification of what each level draws.
 const fragmentSource = `
 precision highp float;
-#define MAX_THRESHOLDS ${MAX_THRESHOLDS}
 #define TILE_SIZE ${glslFloat(TILE_SIZE)}
+#define MAX_LEVEL ${glslFloat(MAX_LEVEL)}
+#define LOOKUP_SIZE ${glslFloat(LOOKUP_SIZE)}
 uniform sampler2D u_data;
 uniform sampler2D u_coverage;
 uniform sampler2D u_bayer;
-uniform vec2 u_range;
+uniform sampler2D u_lookup;
 uniform bool u_hasCoverage;
+uniform bool u_hidesBelow;
+uniform bool u_fillsFromTop;
 uniform float u_cellSize;
-uniform float u_patternFrom[MAX_THRESHOLDS];
-uniform float u_patternDensity[MAX_THRESHOLDS];
-uniform int u_patternCount;
-uniform vec3 u_patternColor;
 varying vec2 v_tile;
 
-// A passthrough texel holds the value's level in red and whether it has data in alpha.
+// A passthrough texel holds the value's level in red and whether it has data in alpha. Levels map
+// linearly to values, so interpolating levels interpolates values.
 vec2 weightedTap(vec2 texel, float weight) {
     vec4 data = texture2D(u_data, (texel + 0.5) / TILE_SIZE);
     if (data.a < 0.5) {
         return vec2(0.0);
     }
-    float level = floor(data.r * ${glslFloat(MAX_LEVEL)} + 0.5);
-    float value = mix(u_range.x, u_range.y, level / ${glslFloat(MAX_LEVEL)});
-    return weight * vec2(1.0, value);
-}
-
-float densityAt(float value) {
-    float density = 0.0;
-    for (int i = 0; i < MAX_THRESHOLDS; i++) {
-        if (i >= u_patternCount || value <= u_patternFrom[i]) {
-            break;
-        }
-        density = u_patternDensity[i];
-    }
-    return density;
+    return weight * vec2(1.0, floor(data.r * MAX_LEVEL + 0.5));
 }
 
 void main() {
@@ -88,17 +81,27 @@ void main() {
     if (sum.x < ${glslFloat(MIN_DATA_WEIGHT)}) {
         discard;
     }
-    float density = densityAt(sum.y / sum.x);
+    float level = floor(sum.y / sum.x + 0.5);
+    vec4 drawn = texture2D(u_lookup, vec2((level + 0.5) / LOOKUP_SIZE, 0.5));
+    float density = floor(drawn.a * 255.0 + 0.5) / 64.0;
     if (density <= 0.0) {
         discard;
     }
 
-    // Screen-space cells stay put while the map zooms. A matching layer also overwrites
-    // lower-priority patterns in the gaps of its dither, leaving those gaps for the base map.
+    // Screen-space cells stay put while the map zooms. A layer that hides the ones below also
+    // overwrites their patterns in the gaps of its dither, leaving those gaps for the base map.
+    // Neighbouring layers fill the matrix from opposite ends (fillRank), so a layer that lets
+    // the ones below through leaves them its gaps.
     vec2 screenPixel = floor(gl_FragCoord.xy / u_cellSize);
     vec4 bayerTexel = texture2D(u_bayer, (mod(screenPixel, 8.0) + 0.5) / 8.0);
     float bayer = floor(bayerTexel.r * 255.0 + 0.5) / 64.0;
-    gl_FragColor = bayer < density ? vec4(u_patternColor, 1.0) : vec4(0.0);
+    if (u_fillsFromTop) {
+        bayer = 63.0 / 64.0 - bayer;
+    }
+    if (bayer >= density && !u_hidesBelow) {
+        discard;
+    }
+    gl_FragColor = bayer < density ? vec4(drawn.rgb, 1.0) : vec4(0.0);
 }`;
 
 const compositeVertexSource = `
@@ -124,8 +127,10 @@ const UNIFORM_NAMES = [
     'u_data',
     'u_coverage',
     'u_bayer',
-    'u_range',
+    'u_lookup',
     'u_hasCoverage',
+    'u_hidesBelow',
+    'u_fillsFromTop',
     'u_cellSize',
 ] as const;
 
@@ -135,14 +140,13 @@ export class PatternShader {
     private readonly tilePosition: number;
     private readonly compositePosition: number;
     private readonly uniforms: Record<UniformName, WebGLUniformLocation | null>;
-    private readonly patternLocations: PatternLocations;
     private readonly compositeSampler: WebGLUniformLocation | null;
     private readonly buffer: WebGLBuffer;
     private readonly bayerTexture: WebGLTexture;
     private readonly stackTexture: WebGLTexture;
     private readonly framebuffer: WebGLFramebuffer;
     private readonly coverageTextures = new Map<Uint8Array, WebGLTexture>();
-    private readonly patternValues = new WeakMap<PatternSet, PatternUniforms>();
+    private readonly lookupTextures = new Map<PatternSet, PatternLookupTexture>();
     private width = 0;
     private height = 0;
     private hasContent = false;
@@ -156,7 +160,6 @@ export class PatternShader {
         this.uniforms = Object.fromEntries(
             UNIFORM_NAMES.map(name => [name, gl.getUniformLocation(this.tileProgram, name)]),
         ) as Record<UniformName, WebGLUniformLocation | null>;
-        this.patternLocations = patternLocations(gl, this.tileProgram, 'u_pattern');
         const buffer = gl.createBuffer();
         const framebuffer = gl.createFramebuffer();
         if (!buffer || !framebuffer) {
@@ -187,6 +190,7 @@ export class PatternShader {
     ): void {
         const gl = this.gl;
         this.releaseCoverageTexturesExcept(layers);
+        this.releaseLookupTexturesExcept(layers);
         this.hasContent =
             layers.some(({ tiles }) => tiles.length > 0) &&
             gl.drawingBufferWidth > 0 &&
@@ -211,21 +215,18 @@ export class PatternShader {
             this.bindGeometry(this.tileProgram, this.tilePosition);
             const uniforms = this.uniforms;
             gl.uniformMatrix4fv(uniforms.u_matrix, false, matrix);
-            gl.uniform1f(uniforms.u_cellSize, ditherCellSize());
+            gl.uniform1f(uniforms.u_cellSize, ditherCellSize(drawingBufferPixelsPerCssPixel(gl)));
             gl.uniform1i(uniforms.u_data, DATA_UNIT);
             gl.uniform1i(uniforms.u_coverage, COVERAGE_UNIT);
             gl.uniform1i(uniforms.u_bayer, BAYER_UNIT);
+            gl.uniform1i(uniforms.u_lookup, LOOKUP_UNIT);
             bindTexture(gl, BAYER_UNIT, this.bayerTexture);
 
             for (let index = layers.length - 1; index >= 0; index--) {
-                const { pattern, valueRange, tiles } = layers[index];
-                let values = this.patternValues.get(pattern);
-                if (!values) {
-                    values = patternUniforms(pattern);
-                    this.patternValues.set(pattern, values);
-                }
-                setPatternUniforms(gl, this.patternLocations, values);
-                gl.uniform2f(uniforms.u_range, ...valueRange);
+                const { pattern, valueRange, hidesBelow, fillsFromTop, tiles } = layers[index];
+                bindTexture(gl, LOOKUP_UNIT, this.lookupTexture(pattern, valueRange));
+                gl.uniform1i(uniforms.u_hidesBelow, hidesBelow ? 1 : 0);
+                gl.uniform1i(uniforms.u_fillsFromTop, fillsFromTop ? 1 : 0);
                 for (const tile of tiles) {
                     this.drawTile(tile, mapZoom);
                 }
@@ -257,6 +258,7 @@ export class PatternShader {
     destroy(): void {
         const gl = this.gl;
         this.releaseCoverageTexturesExcept([]);
+        this.releaseLookupTexturesExcept([]);
         gl.deleteTexture(this.bayerTexture);
         gl.deleteTexture(this.stackTexture);
         gl.deleteFramebuffer(this.framebuffer);
@@ -361,6 +363,47 @@ export class PatternShader {
             }
         }
     }
+
+    // The alpha byte holds a density, which premultiplying, if Windy's renderer left it switched
+    // on, would fold into the colour.
+    private lookupTexture(pattern: PatternSet, range: ValueRange): WebGLTexture {
+        const cached = this.lookupTextures.get(pattern);
+        if (cached && cached.range[0] === range[0] && cached.range[1] === range[1]) {
+            return cached.texture;
+        }
+        const gl = this.gl;
+        if (cached) {
+            gl.deleteTexture(cached.texture);
+        }
+        gl.activeTexture(gl.TEXTURE0 + LOOKUP_UNIT);
+        const texture = createTexture(gl);
+        const premultiply: boolean = gl.getParameter(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL);
+        gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+        gl.texImage2D(
+            gl.TEXTURE_2D,
+            0,
+            gl.RGBA,
+            LOOKUP_SIZE,
+            1,
+            0,
+            gl.RGBA,
+            gl.UNSIGNED_BYTE,
+            patternLookup(pattern, range, patternColorAt(pattern)),
+        );
+        gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, premultiply);
+        this.lookupTextures.set(pattern, { range, texture });
+        return texture;
+    }
+
+    private releaseLookupTexturesExcept(layers: ReadonlyArray<PatternDrawLayer>): void {
+        const active = new Set(layers.map(({ pattern }) => pattern));
+        for (const [pattern, { texture }] of this.lookupTextures) {
+            if (!active.has(pattern)) {
+                this.gl.deleteTexture(texture);
+                this.lookupTextures.delete(pattern);
+            }
+        }
+    }
 }
 
 function bindTexture(gl: WebGLRenderingContext, unit: number, texture: WebGLTexture): void {
@@ -368,64 +411,20 @@ function bindTexture(gl: WebGLRenderingContext, unit: number, texture: WebGLText
     gl.bindTexture(gl.TEXTURE_2D, texture);
 }
 
-interface PatternLocations {
-    from: WebGLUniformLocation | null;
-    density: WebGLUniformLocation | null;
-    count: WebGLUniformLocation | null;
-    color: WebGLUniformLocation | null;
-}
-
-interface PatternUniforms {
-    from: Float32Array;
-    density: Float32Array;
-    count: number;
-    color: Float32Array;
+// A pattern's lookup table, built for the value range its tiles were decoded with.
+interface PatternLookupTexture {
+    range: ValueRange;
+    texture: WebGLTexture;
 }
 
 type UniformName = (typeof UNIFORM_NAMES)[number];
 
-function patternUniforms(set: PatternSet): PatternUniforms {
-    const thresholds = sortedUniqueByFrom(set.thresholds).slice(0, MAX_THRESHOLDS);
-    // uniform1fv rejects empty arrays, so both always hold MAX_THRESHOLDS values.
-    const from = new Float32Array(MAX_THRESHOLDS);
-    const density = new Float32Array(MAX_THRESHOLDS);
-    thresholds.forEach((threshold, index) => {
-        from[index] = threshold.from;
-        density[index] = threshold.density;
-    });
-    return { from, density, count: thresholds.length, color: parseColor(set.color) };
-}
-
-function setPatternUniforms(
-    gl: WebGLRenderingContext,
-    locations: PatternLocations,
-    values: PatternUniforms,
-): void {
-    gl.uniform1fv(locations.from, values.from);
-    gl.uniform1fv(locations.density, values.density);
-    gl.uniform1i(locations.count, values.count);
-    gl.uniform3fv(locations.color, values.color);
-}
-
-function patternLocations(
-    gl: WebGLRenderingContext,
-    program: WebGLProgram,
-    prefix: string,
-): PatternLocations {
-    return {
-        from: gl.getUniformLocation(program, `${prefix}From`),
-        density: gl.getUniformLocation(program, `${prefix}Density`),
-        count: gl.getUniformLocation(program, `${prefix}Count`),
-        color: gl.getUniformLocation(program, `${prefix}Color`),
-    };
-}
-
-// '#rrggbb' → RGB channels in 0…1.
-function parseColor(color: string): Float32Array {
-    const value = parseInt(color.slice(1), 16);
-    return Float32Array.of((value >> 16) & 255, (value >> 8) & 255, value & 255).map(
-        channel => channel / 255,
-    );
+// Windy sizes the map's drawing buffer itself, possibly below `devicePixelRatio`, so the cells are
+// sized from the buffer's actual resolution.
+function drawingBufferPixelsPerCssPixel(gl: WebGLRenderingContext): number {
+    const { canvas } = gl;
+    const cssWidth = canvas instanceof HTMLCanvasElement ? canvas.clientWidth : 0;
+    return cssWidth > 0 ? gl.drawingBufferWidth / cssWidth : devicePixelRatio;
 }
 
 function compileShader(gl: WebGLRenderingContext, type: number, source: string): WebGLShader {

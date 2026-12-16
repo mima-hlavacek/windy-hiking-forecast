@@ -1,6 +1,7 @@
 import fc from 'fast-check';
 import { describe, expect, it } from 'vitest';
-import { coversTime, effectiveLevel, forecastTime, modelOptions } from './layerSource';
+import { accumulationStart } from './accumulation';
+import { coversTime, effectiveLevel, forecastTime, modelOptions, sameSource } from './layerSource';
 import type { LevelId, ProductId } from './layerSource';
 
 const HOUR = 3600 * 1000;
@@ -20,6 +21,29 @@ const steps = fc
     .map(values => [...values].sort((a, b) => a - b));
 
 const LEVELS: ReadonlyArray<LevelId> = ['surface', '100m', '950h', '850h', '500h', '300h', '10h'];
+
+describe('accumulation windows', () => {
+    const calendar = { refTimeTs: 0, end: 342 * HOUR, timestamps: every(3, 0, 342) };
+
+    it.each([
+        { at: 1.5, duration: 1, start: 3 },
+        { at: 6, duration: 336, start: 6 },
+        { at: 7.5, duration: 336, start: null },
+        { at: 341, duration: 1, start: null },
+        { at: -1, duration: 1, start: null },
+    ])('resolves a $duration-hour window at hour $at', ({ at, duration, start }) => {
+        const result = accumulationStart(calendar, at * HOUR, duration);
+
+        expect(result).toBe(start === null ? null : start * HOUR);
+    });
+
+    it('distinguishes the same model and level with different durations', () => {
+        const source = { product: 'gfs', level: 'surface', accumulationHours: 1 } as const;
+
+        expect(sameSource(source, { ...source, accumulationHours: 24 })).toBe(false);
+        expect(sameSource(source, { ...source })).toBe(true);
+    });
+});
 
 describe('coversTime', () => {
     // A 00Z run's steps 03Z…48Z, every 3 hours.

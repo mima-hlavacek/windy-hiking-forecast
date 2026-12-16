@@ -1,16 +1,98 @@
+<!-- A legend drop is accepted anywhere on the page, as the drop marker always shows a place: above
+     the list stands for the top, below it for the bottom. Capturing keeps Windy's handlers from
+     refusing the drop over the map. -->
+<svelte:window on:dragover|capture={dragOverPage} on:drop|capture={dropOnPage} />
+
 <!-- The section only intercepts control keystrokes before they reach Windy's map shortcuts. -->
 <!-- svelte-ignore a11y-no-static-element-interactions -->
 <section class="slo-panel" on:keydown={stopWindyShortcuts}>
     {#if stackRows.length}
-        <div class="slo-legends">
-            {#each stackRows as row (row.id)}
-                <div class="slo-legend-entry">
+        <div class="slo-legends" bind:this={legendList}>
+            {#each stackRows as row, index (row.id)}
+                <div
+                    class="slo-legend-entry"
+                    class:slo-legend-lifted={legendDrag?.lifted && legendDrag.id === row.id}
+                    class:slo-drop-before={dropGap === index}
+                    class:slo-drop-after={dropGap === stackRows.length &&
+                        index === stackRows.length - 1}
+                >
                     <DitherLegend
                         label={row.entry.name}
                         source={row.entry.source}
                         pattern={row.pattern}
+                        fillsFromTop={row.fillsFromTop}
+                        accumulationHours={row.source.accumulationHours}
                         {unitsRevision}
-                    />
+                        movable={stackRows.length > 1}
+                        on:duration={event => chooseAccumulationHours(row.id, event.detail)}
+                        on:dragstart={event => startLegendDrag(event, row.id)}
+                        on:dragend={() => (legendDrag = null)}
+                        on:click={() => toggleMoveArrows(row.id)}
+                    >
+                        {#if stackRows.length > 1}
+                            {#each LEGEND_MOVES as move (move.step)}
+                                {@const target = index + move.step}
+                                <button
+                                    type="button"
+                                    class="slo-legend-action slo-legend-move"
+                                    class:slo-legend-move-revealed={revealedMoveId === row.id}
+                                    disabled={target < 0 || target >= stackRows.length}
+                                    aria-label="Move {row.label} {move.direction}"
+                                    on:click={() => moveLayer(row.id, target)}>{move.arrow}</button
+                                >
+                            {/each}
+                        {/if}
+                        <!-- The bottom layer has only the base map below it. -->
+                        {#if index < stackRows.length - 1}
+                            <button
+                                type="button"
+                                class="slo-legend-action slo-legend-below"
+                                aria-pressed={!row.hidesBelow}
+                                aria-label="Let the layers below {row.label} show through its gaps"
+                                title={row.hidesBelow
+                                    ? "The pattern's gaps show the base map. Click to show the layers below in them."
+                                    : "The pattern's gaps show the layers below. Click to show the base map in them."}
+                                on:click={() => setHidesBelow(row.id, !row.hidesBelow)}
+                            >
+                                <svg viewBox="0 0 16 16" aria-hidden="true">
+                                    <path d="M8 2l6 3.5-6 3.5-6-3.5z" fill="currentColor" />
+                                    <path
+                                        d="M2 9l6 3.5 6-3.5"
+                                        fill="none"
+                                        stroke="currentColor"
+                                        stroke-width="1.4"
+                                        stroke-linejoin="round"
+                                    />
+                                </svg>
+                            </button>
+                        {/if}
+                        <button
+                            type="button"
+                            class="slo-legend-action"
+                            aria-haspopup="dialog"
+                            aria-label="Edit colour and thresholds of {row.label}"
+                            title="Colour and thresholds"
+                            on:click={() => editLayer(row.id)}
+                        >
+                            <svg viewBox="0 0 16 16" aria-hidden="true">
+                                <path
+                                    d="M2 4.5h6m4 0h2M2 11.5h2m4 0h6"
+                                    stroke="currentColor"
+                                    stroke-width="1.6"
+                                    stroke-linecap="round"
+                                />
+                                <circle cx="10" cy="4.5" r="2" fill="currentColor" />
+                                <circle cx="6" cy="11.5" r="2" fill="currentColor" />
+                            </svg>
+                        </button>
+                        <button
+                            type="button"
+                            class="slo-legend-action"
+                            aria-label="Remove {row.label}"
+                            title="Remove layer"
+                            on:click={() => removeLayer(row.id)}>×</button
+                        >
+                    </DitherLegend>
                     <SourcePicker
                         entry={row.entry}
                         source={row.source}
@@ -33,21 +115,33 @@
         </div>
     {/if}
     <div class="slo-panel-actions">
+        {#if catalogue.length}
+            <select
+                class="slo-add-layer"
+                aria-label="Layer to add"
+                on:change={event => addLayer(event.currentTarget)}
+            >
+                <option value="" disabled selected>Add a layer</option>
+                {#each alphabeticalCatalogue as entry (entry.overlay)}
+                    <option value={entry.overlay}>{entry.name}</option>
+                {/each}
+            </select>
+        {/if}
         <button
             type="button"
-            class="slo-button"
+            class="slo-button slo-settings-button"
             aria-haspopup="dialog"
-            on:click={() => layersDialog.showModal()}
-        >
-            Layers
-        </button>
-        <button
-            type="button"
-            class="slo-button"
-            aria-haspopup="dialog"
+            aria-label="Settings"
+            title="Settings"
             on:click={() => settingsDialog.showModal()}
         >
-            Settings
+            <!-- The "settings" icon of Google's Material Icons, Apache License 2.0. -->
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+                <path
+                    fill="currentColor"
+                    d="M19.14 12.94c.04-.3.06-.61.06-.94 0-.32-.02-.64-.07-.94l2.03-1.58c.18-.14.23-.41.12-.61l-1.92-3.32c-.12-.22-.37-.29-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94l-.36-2.54c-.04-.24-.24-.41-.48-.41h-3.84c-.24 0-.43.17-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96c-.22-.08-.47 0-.59.22L2.74 8.87c-.12.21-.08.47.12.61l2.03 1.58c-.05.3-.09.63-.09.94s.02.64.07.94l-2.03 1.58c-.18.14-.23.41-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32c.12-.22.07-.47-.12-.61l-2.01-1.58zM12 15.6c-1.98 0-3.6-1.62-3.6-3.6s1.62-3.6 3.6-3.6 3.6 1.62 3.6 3.6-1.62 3.6-3.6 3.6z"
+                />
+            </svg>
         </button>
     </div>
 </section>
@@ -56,92 +150,33 @@
 <!-- svelte-ignore a11y-no-noninteractive-element-interactions -->
 <dialog
     class="slo-dialog"
-    aria-labelledby="slo-layers-title"
+    aria-labelledby="slo-layer-title"
     closedby="any"
-    bind:this={layersDialog}
+    bind:this={layerDialog}
     use:closeOnBackdrop
     on:keydown|stopPropagation
 >
     <header class="slo-dialog-header">
-        <h2 id="slo-layers-title">Layers</h2>
+        <h2 id="slo-layer-title">{editedRow?.entry.name ?? ''}</h2>
         <button
             type="button"
             class="slo-button slo-dialog-done"
-            on:click={() => layersDialog.close()}>Done</button
+            on:click={() => layerDialog.close()}>Done</button
         >
     </header>
     <div class="slo-dialog-body">
-        {#if stackRows.length > 1}
-            <p class="slo-priority-help">
-                The first layer with a visible pattern at each location takes priority.
-            </p>
-        {/if}
-        <ol class="slo-layer-list">
-            {#each stackRows as row, index (row.id)}
-                {@const expanded = !collapsedLayerIds.includes(row.id)}
-                <li class="slo-layer">
-                    <div class="slo-layer-actions">
-                        <button
-                            type="button"
-                            class="slo-layer-name"
-                            aria-expanded={expanded}
-                            aria-controls="slo-layer-{row.id}"
-                            on:click={() => toggleLayerEditor(row.id)}
-                        >
-                            <span aria-hidden="true">{expanded ? '▾' : '▸'}</span>
-                            {row.label}
-                        </button>
-                        <button
-                            type="button"
-                            class="slo-button slo-layer-action"
-                            disabled={index === 0}
-                            aria-label="Move {row.label} up"
-                            title="Move up"
-                            on:click={() => moveLayer(row.id, -1)}>↑</button
-                        >
-                        <button
-                            type="button"
-                            class="slo-button slo-layer-action"
-                            disabled={index === stackRows.length - 1}
-                            aria-label="Move {row.label} down"
-                            title="Move down"
-                            on:click={() => moveLayer(row.id, 1)}>↓</button
-                        >
-                        <button
-                            type="button"
-                            class="slo-button slo-layer-action"
-                            aria-label="Remove {row.label}"
-                            title="Remove layer"
-                            on:click={() => removeLayer(row.id)}>×</button
-                        >
-                    </div>
-                    <div id="slo-layer-{row.id}" hidden={!expanded}>
-                        {#if expanded}
-                            <div class="slo-layer-editor">
-                                <ThresholdEditor
-                                    entry={row.entry}
-                                    pattern={row.pattern}
-                                    {unitsRevision}
-                                    on:preview={event => previewPattern(row.id, event.detail)}
-                                    on:save={event => savePattern(row.id, event.detail)}
-                                    on:reset={() => resetPattern(row.id)}
-                                />
-                            </div>
-                        {/if}
-                    </div>
-                </li>
-            {/each}
-        </ol>
-        {#if catalogue.length}
-            <form class="slo-add-layer" on:submit|preventDefault={addLayer}>
-                <select aria-label="Layer to add" bind:value={overlayToAdd}>
-                    <option value="" disabled>Choose a layer</option>
-                    {#each catalogue as entry (entry.overlay)}
-                        <option value={entry.overlay}>{entry.name}</option>
-                    {/each}
-                </select>
-                <button type="submit" class="slo-button" disabled={!overlayToAdd}>Add layer</button>
-            </form>
+        {#if editedRow}
+            {@const row = editedRow}
+            {#key row.id}
+                <ThresholdEditor
+                    entry={row.entry}
+                    pattern={row.pattern}
+                    fillsFromTop={row.fillsFromTop}
+                    {unitsRevision}
+                    on:preview={event => previewPattern(row.id, event.detail)}
+                    on:save={event => savePattern(row.id, event.detail)}
+                />
+            {/key}
         {/if}
     </div>
 </dialog>
@@ -164,17 +199,23 @@
         >
     </header>
     <div class="slo-dialog-body slo-settings">
-        {#each rememberOptions as option (option.key)}
-            <label>
-                <input
-                    type="checkbox"
-                    checked={settings[option.key]}
-                    on:change={event =>
-                        storeSettings({ ...settings, [option.key]: event.currentTarget.checked })}
-                />
-                {option.label}
-            </label>
-        {/each}
+        <fieldset>
+            <legend>On plugin startup</legend>
+            {#each rememberOptions as option (option.key)}
+                <label>
+                    <input
+                        type="checkbox"
+                        checked={settings[option.key]}
+                        on:change={event =>
+                            storeSettings({
+                                ...settings,
+                                [option.key]: event.currentTarget.checked,
+                            })}
+                    />
+                    {option.label}
+                </label>
+            {/each}
+        </fieldset>
     </div>
 </dialog>
 
@@ -194,6 +235,7 @@
     import { wind2obj } from '@windy/utils';
     import { onDestroy, onMount } from 'svelte';
 
+    import { DEFAULT_ACCUMULATION_HOURS } from './accumulation';
     import {
         baseSource,
         buildCatalogue,
@@ -203,7 +245,7 @@
         toWeatherParams,
     } from './catalogue';
     import DitherLegend from './DitherLegend.svelte';
-    import DitherStackLayer from './DitherStackLayer';
+    import DitherStackLayer, { fillsFromTop } from './DitherStackLayer';
     import { sameSource } from './layerSource';
     import { createPickerRows } from './pickerRows';
     import config from './pluginConfig';
@@ -214,6 +256,7 @@
         startupLayers,
         withAddedLayer,
         withLayer,
+        withMovedLayer,
     } from './settings';
     import SourcePicker from './SourcePicker.svelte';
     import ThresholdEditor from './ThresholdEditor.svelte';
@@ -227,9 +270,9 @@
     import type { FullRenderParameters, LatLon, WeatherParameters } from '@windy/interfaces.d';
     import type { CatalogueEntry, OverlayId } from './catalogue';
     import type { LayerNotice } from './DitherStackLayer';
-    import type { LayerSource, ProductId } from './layerSource';
+    import type { ForecastSource, LayerSource, ProductId } from './layerSource';
     import type { PickerRow } from './pickerRows';
-    import type { PatternOverride, StoredSettings } from './settings';
+    import type { PatternOverride, SavedLayer, StoredSettings } from './settings';
     import type { PatternSet } from './thresholds';
 
     type PickerSourceId = PickerRow['id'];
@@ -244,10 +287,22 @@
     interface StackRow {
         id: string;
         entry: CatalogueEntry;
-        source: LayerSource;
+        source: ForecastSource;
         pattern: PatternSet;
         label: string;
         locked: boolean;
+        hidesBelow: boolean;
+        fillsFromTop: boolean;
+    }
+
+    // A legend entry dragged by its title.
+    interface LegendDrag {
+        id: string;
+        // Whether the entry left behind is faded. Set after the browser has taken the drag image.
+        lifted: boolean;
+        // The entry the layer would be dropped before, the entry count standing for the end; null
+        // until the drag moves over the page.
+        gap: number | null;
     }
 
     // The interpolator answers from tiles loaded for the view, so a point outside it may never get a
@@ -256,12 +311,26 @@
 
     const DRAG_UPDATE_INTERVAL_MS = 100;
 
+    const LEGEND_MOVES = [
+        { step: -1, arrow: '↑', direction: 'up' },
+        { step: 1, arrow: '↓', direction: 'down' },
+    ] as const;
+
+    // Firefox starts a drag only once it carries data. A private type keeps the drag from dropping
+    // the layer id as text into Windy's fields.
+    const LEGEND_DRAG_TYPE = 'application/x-second-layer-overlay-layer';
+
     const { name } = config;
     const catalogue = buildCatalogue();
     const overlayToEntry = new Map<string, CatalogueEntry>(
         catalogue.map(entry => [entry.overlay, entry]),
     );
     const fallbackOverlay = catalogue.at(0)?.overlay;
+    // The names are translated into the language Windy loaded, so they sort by its rules.
+    const nameCollator = new Intl.Collator(store.get('usedLang'));
+    const alphabeticalCatalogue = [...catalogue].sort((a, b) =>
+        nameCollator.compare(a.name, b.name),
+    );
     const rememberOptions = [
         { key: 'rememberStack', label: 'Remember last layer stack' },
         { key: 'rememberBaseLayer', label: 'Remember last base layer' },
@@ -276,13 +345,20 @@
     let idToNotice: Partial<Record<string, LayerNotice | null>> = {};
     let visibleProducts: ProductId[] = store.get('visibleProducts');
     let unitsRevision = 0;
-    let layersDialog: HTMLDialogElement;
+    let layerDialog: HTMLDialogElement;
     let settingsDialog: HTMLDialogElement;
-    let collapsedLayerIds: string[] = [];
-    let overlayToAdd = '';
+    // Kept after the dialog closes, so that the editor stays mounted while its inputs commit on
+    // blur.
+    let editedLayerId: string | null = null;
+    let legendList: HTMLElement;
+    let legendDrag: LegendDrag | null = null;
+    // The legend whose move arrows a click on its title revealed. Touch screens always show them.
+    let revealedMoveId: string | null = null;
     let isMounted = false;
 
     $: stackRows = rowsFor(settings, displayedBase, idToPreview);
+    $: editedRow = stackRows.find(row => row.id === editedLayerId);
+    $: dropGap = legendDrag && changesOrder(legendDrag) ? legendDrag.gap : null;
 
     let marker: L.Marker | null = null;
     let pickerRows: PickerRow[] = [];
@@ -344,36 +420,93 @@
         }
     }
 
-    function addLayer() {
-        const entry = overlayToEntry.get(overlayToAdd);
+    // The select returns to its placeholder, so that choosing the same layer again adds a copy.
+    function addLayer(select: HTMLSelectElement) {
+        const entry = overlayToEntry.get(select.value);
+        select.value = '';
         if (!entry) {
             return;
         }
-        overlayToAdd = '';
         updateStack(withAddedLayer(settings, entry.overlay));
     }
 
-    function toggleLayerEditor(id: string) {
-        collapsedLayerIds = collapsedLayerIds.includes(id)
-            ? collapsedLayerIds.filter(layerId => layerId !== id)
-            : [...collapsedLayerIds, id];
+    function editLayer(id: string) {
+        editedLayerId = id;
+        layerDialog.showModal();
     }
 
-    function moveLayer(id: string, direction: -1 | 1) {
-        const index = settings.stack.indexOf(id);
-        const other = index + direction;
-        if (index < 0 || other < 0 || other >= settings.stack.length) {
+    // The title is the drag source, but the drag image shows the whole entry, held where the
+    // pointer grabbed it.
+    function startLegendDrag(event: DragEvent, id: string) {
+        const entry = (event.currentTarget as HTMLElement).closest<HTMLElement>(
+            '.slo-legend-entry',
+        );
+        if (!event.dataTransfer || !entry) {
+            event.preventDefault();
             return;
         }
-        const stack = [...settings.stack];
-        [stack[index], stack[other]] = [stack[other], stack[index]];
-        storeSettings({ ...settings, stack });
-        stackLayer.setOrder(stack);
+        const { left, top } = entry.getBoundingClientRect();
+        event.dataTransfer.effectAllowed = 'move';
+        event.dataTransfer.setData(LEGEND_DRAG_TYPE, id);
+        event.dataTransfer.setDragImage(entry, event.clientX - left, event.clientY - top);
+        legendDrag = { id, lifted: false, gap: null };
+        // Svelte applies state changes before the browser takes the drag image, which would then
+        // be faded too.
+        setTimeout(() => {
+            if (legendDrag?.id === id) {
+                legendDrag = { ...legendDrag, lifted: true };
+            }
+        });
+    }
+
+    function dragOverPage(event: DragEvent) {
+        if (!legendDrag || !event.dataTransfer) {
+            return;
+        }
+        event.preventDefault();
+        event.dataTransfer.dropEffect = 'move';
+        const entries = Array.from(legendList.querySelectorAll('.slo-legend-entry'));
+        const gap = entries.filter(entry => {
+            const { top, height } = entry.getBoundingClientRect();
+            return top + height / 2 < event.clientY;
+        }).length;
+        if (gap !== legendDrag.gap) {
+            legendDrag = { ...legendDrag, gap };
+        }
+    }
+
+    function dropOnPage(event: DragEvent) {
+        if (!legendDrag) {
+            return;
+        }
+        event.preventDefault();
+        if (dropGap !== null) {
+            const { id } = legendDrag;
+            moveLayer(id, dropGap > settings.stack.indexOf(id) ? dropGap - 1 : dropGap);
+        }
+        legendDrag = null;
+    }
+
+    // The gaps right above and below the dragged entry leave it where it is.
+    function changesOrder({ id, gap }: LegendDrag): boolean {
+        const index = settings.stack.indexOf(id);
+        return gap !== null && gap !== index && gap !== index + 1;
+    }
+
+    function toggleMoveArrows(id: string) {
+        revealedMoveId = revealedMoveId === id ? null : id;
+    }
+
+    function moveLayer(id: string, index: number) {
+        const next = withMovedLayer(settings, id, index);
+        storeSettings(next);
+        // The rows, not the stored stack, which can name layers this Windy version lacks: the
+        // dither parity counts the same layers as the legends.
+        stackLayer.setOrder(rowsFor(next, displayedBase, idToPreview).map(row => row.id));
         refreshOpenPicker();
     }
 
     function removeLayer(id: string) {
-        collapsedLayerIds = collapsedLayerIds.filter(layerId => layerId !== id);
         clearPreview(id);
         delete idToNotice[id];
         idToNotice = { ...idToNotice };
@@ -381,12 +514,24 @@
     }
 
     function setLocked(row: StackRow, locked: boolean) {
-        updateStack(withLayer(settings, row.id, { source: locked ? undefined : row.source }));
+        const { product, level } = row.source;
+        updateStack(
+            withLayer(settings, row.id, { source: locked ? undefined : { product, level } }),
+        );
     }
 
     function chooseSource(row: StackRow, requested: LayerSource) {
         const source = effectiveSource(row.entry, getCurrentWeatherParams(), requested);
         updateStack(withLayer(settings, row.id, { source }));
+    }
+
+    // Hiding is the default, so only a layer that lets the ones below through stores the choice.
+    function setHidesBelow(id: string, hidesBelow: boolean) {
+        updateStack(withLayer(settings, id, { hidesBelow: hidesBelow ? undefined : false }));
+    }
+
+    function chooseAccumulationHours(id: string, accumulationHours: number) {
+        updateStack(withLayer(settings, id, { accumulationHours }));
     }
 
     function previewPattern(id: string, pattern: PatternSet) {
@@ -401,11 +546,6 @@
                 pattern: { ...settings.idToLayer[id].pattern, ...override },
             }),
         );
-    }
-
-    function resetPattern(id: string) {
-        clearPreview(id);
-        updateStack(withLayer(settings, id, { pattern: undefined }));
     }
 
     function clearPreview(id: string) {
@@ -509,7 +649,7 @@
                 row =>
                     !sameSource(
                         row.source,
-                        effectiveSource(row.entry, base, settings.idToLayer[row.id].source),
+                        layerForecastSource(row.entry, base, settings.idToLayer[row.id]),
                     ) || idToNotice[row.id] === 'Could not load this layer',
             )
         ) {
@@ -546,6 +686,7 @@
             row.entry,
             row.source,
             row.pattern,
+            row.hidesBelow,
             base,
             timestamp,
         );
@@ -563,13 +704,13 @@
         previews: Record<string, PatternSet>,
     ): StackRow[] {
         const baseLayerSource = baseSource(base);
-        return current.stack.flatMap(id => {
+        const available = current.stack.flatMap(id => {
             const layer = current.idToLayer[id];
             const entry = overlayToEntry.get(layer.overlay);
             if (!entry) {
                 return [];
             }
-            const source = effectiveSource(entry, base, layer.source);
+            const source = layerForecastSource(entry, base, layer);
             return [
                 {
                     id,
@@ -578,9 +719,24 @@
                     label: entry.name + sourceSuffix(source, baseLayerSource),
                     pattern: previews[id] ?? resolvePattern(entry, layer.pattern),
                     locked: layer.source === undefined,
+                    hidesBelow: layer.hidesBelow ?? true,
                 },
             ];
         });
+        return available.map((row, index) => ({ ...row, fillsFromTop: fillsFromTop(index) }));
+    }
+
+    function layerForecastSource(
+        entry: CatalogueEntry,
+        base: WeatherParameters,
+        { source, accumulationHours }: SavedLayer,
+    ): ForecastSource {
+        return {
+            ...effectiveSource(entry, base, source),
+            accumulationHours: entry.accumulates
+                ? (accumulationHours ?? DEFAULT_ACCUMULATION_HOURS)
+                : undefined,
+        };
     }
 
     function getCurrentWeatherParams(): WeatherParameters {
@@ -689,7 +845,9 @@
         const sources: PickerSource[] = [
             {
                 id: 'base',
-                label: overlays[baseOverlay].getName(),
+                label:
+                    overlays[baseOverlay].getName() +
+                    sourceSuffix(baseLayerSource, baseLayerSource),
                 sample: (latLon, abort) => sampleBase(baseOverlay, latLon, abort),
             },
         ];
@@ -957,31 +1115,132 @@
         display: flex;
         flex-direction: column;
         max-height: min(420px, 49dvh);
-        padding: 4px 12px;
+        padding-block: 4px;
     }
 
+    /* Windy's desktop pane pads its content itself, its small mobile pane does not. */
     :global(.plugin-mobile-bottom-small) .slo-panel {
         max-height: min(188px, 36dvh);
+        padding-inline: 12px;
     }
 
+    /* The padding keeps focus rings and the drop markers of the outer entries unclipped. */
     .slo-legends {
         min-height: 0;
         overflow: auto;
         overscroll-behavior: contain;
-        padding-inline: 5px;
-        margin-inline: -5px;
+        padding: 4px 5px;
+        margin: -4px -5px 0;
+    }
+
+    .slo-legend-entry {
+        position: relative;
+        border-radius: 4px;
     }
 
     .slo-legend-entry + .slo-legend-entry {
         margin-top: 6px;
     }
 
+    .slo-legend-lifted {
+        opacity: 0.4;
+    }
+
+    .slo-drop-before::before,
+    .slo-drop-after::after {
+        position: absolute;
+        inset-inline: 0;
+        height: 2px;
+        border-radius: 1px;
+        background: #d49500;
+        content: '';
+    }
+
+    .slo-drop-before::before {
+        top: -4px;
+    }
+
+    .slo-drop-after::after {
+        bottom: -4px;
+    }
+
+    .slo-legend-action {
+        display: flex;
+        flex: none;
+        align-items: center;
+        justify-content: center;
+        width: 18px;
+        height: 18px;
+        padding: 0;
+        border: none;
+        border-radius: 3px;
+        background: rgba(255, 255, 255, 0.1);
+        color: inherit;
+        font-size: 13px;
+        line-height: 1;
+        cursor: pointer;
+
+        svg {
+            width: 12px;
+            height: 12px;
+        }
+    }
+
+    /* Lit while the layers below show through, which departs from the default. */
+    .slo-legend-below[aria-pressed='true'] {
+        background: rgba(255, 255, 255, 0.35);
+    }
+
+    /* A built-in drag needs a mouse, so touch screens, which may lack it, always show the
+       arrows. */
+    .slo-legend-move:not(.slo-legend-move-revealed) {
+        display: none;
+    }
+
+    @media (pointer: coarse) {
+        .slo-legend-move:not(.slo-legend-move-revealed) {
+            display: flex;
+        }
+    }
+
+    .slo-legend-action:disabled {
+        opacity: 0.35;
+        cursor: default;
+    }
+
+    .slo-settings-button {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        width: 22px;
+        height: 22px;
+        padding: 0;
+
+        svg {
+            width: 14px;
+            height: 14px;
+        }
+    }
+
     .slo-panel-actions {
         display: flex;
         flex-shrink: 0;
         gap: 6px;
-        margin-top: 4px;
         font-size: 11px;
+    }
+
+    .slo-add-layer {
+        flex: 1;
+        min-width: 0;
+        height: 22px;
+        padding: 0 4px;
+        border: 1px solid rgba(255, 255, 255, 0.25);
+        border-radius: 3px;
+        background: rgba(0, 0, 0, 0.25);
+        color: inherit;
+        font: inherit;
+        color-scheme: dark;
+        cursor: pointer;
     }
 
     .slo-button {
@@ -1065,66 +1324,16 @@
         overscroll-behavior: contain;
     }
 
-    .slo-priority-help {
-        margin: 0 0 8px;
-        font-size: 12px;
-    }
-
-    .slo-layer-list {
-        list-style: none;
+    .slo-settings fieldset {
         margin: 0;
         padding: 0;
-    }
-
-    .slo-layer + .slo-layer {
-        border-top: 1px solid rgba(255, 255, 255, 0.15);
-    }
-
-    .slo-layer-actions,
-    .slo-add-layer {
-        display: flex;
-        align-items: center;
-        gap: 4px;
-        padding-block: 4px;
-    }
-
-    .slo-layer-name {
-        flex: 1;
-        min-width: 0;
-        padding: 4px 0;
         border: 0;
-        background: none;
-        color: inherit;
-        text-align: left;
-        font: inherit;
-        cursor: pointer;
     }
 
-    .slo-layer-action {
-        min-width: 30px;
-        min-height: 30px;
-    }
-
-    .slo-layer-editor {
-        padding: 6px 0 12px 12px;
-    }
-
-    .slo-add-layer {
-        gap: 8px;
-        margin-top: 8px;
-    }
-
-    .slo-add-layer select {
-        flex: 1;
-        min-width: 0;
-        min-height: 30px;
-        color: inherit;
-        color-scheme: dark;
-        font: inherit;
-    }
-
-    .slo-add-layer button {
-        min-height: 30px;
+    .slo-settings legend {
+        margin-bottom: 2px;
+        padding: 0;
+        font-weight: 600;
     }
 
     .slo-settings label {

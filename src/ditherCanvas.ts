@@ -1,36 +1,48 @@
-import { ditherCellSize, getBayerValue, isDithered } from './bayer';
+import { ditherCellSize, fillRank, getBayerValue, isDithered } from './bayer';
 import type { ActionReturn } from 'svelte/action';
 
-export interface DitherPaint {
-    densities: ReadonlyArray<number>; // equal-width segments, left to right
-    color: string;
+// A stretch drawn with one density, its colour running from the pattern's colour at `from` to its
+// colour at `to`.
+export interface DitherSegment {
+    density: number;
+    from: number;
+    to: number;
 }
 
-interface PixelSize {
+// Equal-width segments, left to right, the pattern's colour at a value, and which end of the
+// matrix its layer fills from (see `fillRank`).
+export interface DitherPaint {
+    segments: ReadonlyArray<DitherSegment>;
+    colorAt: (value: number) => string;
+    fillsFromTop: boolean;
+}
+
+interface CanvasResolution {
     width: number;
     height: number;
+    pixelsPerCssPixel: number;
 }
 
 // Neutral grey, so that both white and black patterns stay visible.
 const BACKGROUND = '#808080';
 
 // Svelte action keeping a canvas painted with dither segments, using the same cell rule as the map
-// layer. The canvas takes its pixel size from its CSS size in device pixels, so its cells are as
-// many physical pixels wide as on the map.
+// layer. The canvas takes its pixel size from its CSS size in device pixels, and its cells from
+// that same resolution, so they are about one CSS pixel wide as on the map.
 export function ditherCanvas(
     canvas: HTMLCanvasElement,
     initial: DitherPaint,
 ): ActionReturn<DitherPaint> {
     let paint = initial;
-    let size: PixelSize | null = null;
+    let resolution: CanvasResolution | null = null;
     let frame: number | null = null;
 
     const schedule = () => {
         if (frame == null) {
             frame = requestAnimationFrame(() => {
                 frame = null;
-                if (size) {
-                    draw(canvas, size, paint);
+                if (resolution) {
+                    draw(canvas, resolution, paint);
                 }
             });
         }
@@ -38,7 +50,7 @@ export function ditherCanvas(
 
     // Also fires once when observation starts, which draws the initial state.
     const observer = new ResizeObserver(([entry]) => {
-        size = devicePixelSize(entry);
+        resolution = canvasResolution(entry);
         schedule();
     });
     // The device-pixel box also reports changes of devicePixelRatio alone. Safari rejects it.
@@ -64,8 +76,8 @@ export function ditherCanvas(
 
 function draw(
     canvas: HTMLCanvasElement,
-    { width, height }: PixelSize,
-    { densities, color }: DitherPaint,
+    { width, height, pixelsPerCssPixel }: CanvasResolution,
+    { segments, colorAt, fillsFromTop }: DitherPaint,
 ): void {
     canvas.width = width;
     canvas.height = height;
@@ -75,15 +87,18 @@ function draw(
         return;
     }
 
-    const cellSize = ditherCellSize();
+    const cellSize = ditherCellSize(pixelsPerCssPixel);
     ctx.fillStyle = BACKGROUND;
     ctx.fillRect(0, 0, width, height);
-    ctx.fillStyle = color;
     for (let x = 0; x < width; x++) {
-        const density = densities[Math.floor((x * densities.length) / width)];
+        const position = ((x + 0.5) * segments.length) / width;
+        const index = Math.floor(position);
+        const { density, from, to } = segments[index];
+        ctx.fillStyle = colorAt(from + (position - index) * (to - from));
         const cellX = Math.floor(x / cellSize);
         for (let y = 0; y < height; y++) {
-            if (isDithered(getBayerValue(cellX, Math.floor(y / cellSize)), density)) {
+            const bayer = getBayerValue(cellX, Math.floor(y / cellSize));
+            if (isDithered(fillRank(bayer, fillsFromTop), density)) {
                 ctx.fillRect(x, y, 1, 1);
             }
         }
@@ -92,15 +107,22 @@ function draw(
 
 // The canvas's content box in device pixels. Safari doesn't report those, so there it's the CSS size
 // scaled by devicePixelRatio, which may land a fraction of a pixel off the screen's pixel grid.
-function devicePixelSize(entry: ResizeObserverEntry): PixelSize {
-    // Typed as always present, but undefined in Safari.
-    const devicePixels = entry.devicePixelContentBoxSize as
-        | ResizeObserverEntry['devicePixelContentBoxSize']
-        | undefined;
-    const [box] = devicePixels ?? entry.contentBoxSize;
-    const scale = devicePixels ? 1 : devicePixelRatio;
-    return {
-        width: Math.max(1, Math.round(box.inlineSize * scale)),
-        height: Math.max(1, Math.round(box.blockSize * scale)),
+function canvasResolution(entry: ResizeObserverEntry): CanvasResolution {
+    const [cssBox] = entry.contentBoxSize;
+    const deviceBox = reportedDevicePixelBox(entry) ?? {
+        inlineSize: cssBox.inlineSize * devicePixelRatio,
+        blockSize: cssBox.blockSize * devicePixelRatio,
     };
+    const width = Math.max(1, Math.round(deviceBox.inlineSize));
+    return {
+        width,
+        height: Math.max(1, Math.round(deviceBox.blockSize)),
+        pixelsPerCssPixel: cssBox.inlineSize > 0 ? width / cssBox.inlineSize : devicePixelRatio,
+    };
+}
+
+// Typed as always present, but undefined in Safari.
+function reportedDevicePixelBox(entry: ResizeObserverEntry): ResizeObserverSize | undefined {
+    const sizes = entry.devicePixelContentBoxSize as ReadonlyArray<ResizeObserverSize> | undefined;
+    return sizes?.[0];
 }

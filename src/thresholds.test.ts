@@ -18,10 +18,10 @@ import {
     unitConversion,
     unitStep,
     unitSuffix,
-    withAddedThreshold,
+    withAddedRow,
     withDensity,
-    withoutThreshold,
-    withThresholdValue,
+    withoutRow,
+    withRowValue,
 } from './thresholds';
 import type { Metric } from '@windy/Metric';
 import type { Threshold, UnitConversion } from './thresholds';
@@ -51,6 +51,9 @@ function linear(k: number, precision: number): UnitConversion {
     return { forward: x => x * k, precision };
 }
 
+// The row an empty list starts with, where these tests add to rows that exist.
+const FIRST: Threshold = { from: 7, density: 0.5 };
+
 function rows(...froms: number[]): Threshold[] {
     return froms.map((from, i) => ({ from, density: i / 10 }));
 }
@@ -60,13 +63,15 @@ function shown(thresholds: ReadonlyArray<Threshold>, conversion: UnitConversion)
 }
 
 describe('densityAt', () => {
-    it('gives a value the density of the highest threshold strictly below it', () => {
+    it('gives a value the density of the highest threshold strictly below it, or the lone one', () => {
         const clouds = [0, 10, 10.5, 59, 60, 89, 89.5, 100].map(
             v => densityAt(CLOUD_THRESHOLDS, v) * 64,
         );
         expect(clouds).toEqual([0, 0, 1, 1, 2, 2, 3, 3]);
         const rain = [0, 0.5, 0.6, 2, 2.1, 20, 25].map(v => densityAt(RAIN_THRESHOLDS, v) * 64);
         expect(rain).toEqual([0, 0, 10, 10, 15, 25, 30]);
+        const lone = [{ from: 5, density: 0.5 }];
+        expect([-100, 5, 100].map(v => densityAt(lone, v))).toEqual([0.5, 0.5, 0.5]);
     });
 
     it('gives no pattern for NaN and no thresholds', () => {
@@ -222,61 +227,62 @@ describe('editing thresholds', () => {
     const temps = rows(272.15, 282.15, 292.15);
 
     it('stores a typed value in base units', () => {
-        const [edited] = withThresholdValue(rows(2), 0, 15, knots);
+        const [edited] = withRowValue(rows(2), 0, 15, knots);
         expect(edited.from).toBeCloseTo(15 / 1.943844);
         expect(toDisplay(knots, edited.from)).toBe(15);
     });
 
     it('re-sorts the rows after an edit', () => {
-        const edited = withThresholdValue(temps, 0, 25, celsius);
+        const edited = withRowValue(temps, 0, 25, celsius);
         expect(shown(edited, celsius)).toEqual([9, 19, 25]);
         expect(edited[2].density).toBe(temps[0].density);
     });
 
     it('collapses rows that display the same value into the edited row', () => {
-        const edited = withThresholdValue(temps, 0, 19, celsius);
+        const edited = withRowValue(temps, 0, 19, celsius);
         expect(shown(edited, celsius)).toEqual([9, 19]);
         expect(edited[1].density).toBe(temps[0].density);
     });
 
     it('adds a row one step above the last, in display units', () => {
-        const added = withAddedThreshold(temps, celsius);
+        const added = withAddedRow(temps, celsius, FIRST);
         expect(shown(added, celsius)).toEqual([-1, 9, 19, 29]);
         expect(added[3].density).toBe(temps[2].density);
         const forces = rows(toBase(beaufort, 2), toBase(beaufort, 3));
-        expect(shown(withAddedThreshold(forces, beaufort), beaufort)).toEqual([2, 3, 4]);
+        expect(shown(withAddedRow(forces, beaufort, FIRST), beaufort)).toEqual([2, 3, 4]);
     });
 
-    it('adds one unit step above a single row or a non-rising last step', () => {
-        expect(shown(withAddedThreshold(rows(282.15), celsius), celsius)).toEqual([9, 10]);
+    it('starts an empty list with the first row and steps one unit above a single row', () => {
+        expect(withAddedRow([], celsius, FIRST)).toEqual([FIRST]);
+        expect(shown(withAddedRow(rows(282.15), celsius, FIRST), celsius)).toEqual([9, 10]);
         // 8.85 and 9.15 °C both display as 9.
-        expect(shown(withAddedThreshold(rows(282, 282.3), celsius), celsius)).toEqual([9, 9, 10]);
+        expect(shown(withAddedRow(rows(282, 282.3), celsius, FIRST), celsius)).toEqual([9, 9, 10]);
     });
 
     it('rounds the added row to the unit precision', () => {
-        const added = withAddedThreshold(rows(0.1, 0.2), linear(1, 1));
+        const added = withAddedRow(rows(0.1, 0.2), linear(1, 1), FIRST);
         expect(added[2].from).toBe(0.3);
     });
 
     it('adds nothing where the unit has no higher value', () => {
         const forces = rows(toBase(beaufort, 10), toBase(beaufort, 11));
-        const added = withAddedThreshold(forces, beaufort);
+        const added = withAddedRow(forces, beaufort, FIRST);
         expect(added).toEqual(forces);
-        expect(withAddedThreshold(added, beaufort)).toEqual(forces);
+        expect(withAddedRow(added, beaufort, FIRST)).toEqual(forces);
         const belowTop = rows(toBase(beaufort, 9), toBase(beaufort, 10));
-        expect(shown(withAddedThreshold(belowTop, beaufort), beaufort)).toEqual([9, 10, 11]);
+        expect(shown(withAddedRow(belowTop, beaufort, FIRST), beaufort)).toEqual([9, 10, 11]);
     });
 
     it('adds nothing at the maximum number of thresholds', () => {
         const full = rows(...Array.from({ length: MAX_THRESHOLDS }, (_, i) => i));
-        const added = withAddedThreshold(full, linear(1, 0));
+        const added = withAddedRow(full, linear(1, 0), FIRST);
         expect(added).toEqual(full);
         expect(added).not.toBe(full);
     });
 
-    it('removes a row but keeps the last one', () => {
-        expect(withoutThreshold(temps, 1).map(({ from }) => from)).toEqual([272.15, 292.15]);
-        expect(withoutThreshold(rows(5), 0)).toEqual(rows(5));
+    it('removes any row, the last one too', () => {
+        expect(withoutRow(temps, 1).map(({ from }) => from)).toEqual([272.15, 292.15]);
+        expect(withoutRow(rows(5), 0)).toEqual([]);
     });
 
     it('keeps only the last of rows with equal values, in ascending order', () => {

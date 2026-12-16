@@ -1,18 +1,25 @@
+import { isAccumulationDuration } from './accumulation';
 import { MAX_THRESHOLDS, sortedUniqueByFrom } from './thresholds';
 import type { CatalogueEntry, OverlayId } from './catalogue';
 import type { LayerSource, LevelId, ProductId } from './layerSource';
-import type { PatternSet, Threshold } from './thresholds';
+import type { ColorStop, PatternSet, Threshold } from './thresholds';
 
+// Numeric patterns store their whole threshold and colour stop lists; categorical ones store one
+// density and one colour per category.
 export interface PatternOverride {
-    color?: string;
     thresholds?: Threshold[];
+    colorStops?: ColorStop[];
     densities?: number[];
+    colors?: string[];
 }
 
 export interface SavedLayer {
     overlay: OverlayId;
     pattern?: PatternOverride;
     source?: LayerSource;
+    accumulationHours?: number;
+    // Whether the layer's gaps show the base map rather than the layers below; true when absent.
+    hidesBelow?: boolean;
 }
 
 export interface StoredSettings {
@@ -26,7 +33,7 @@ export interface StoredSettings {
 
 export type EntryLookup = (
     overlay: string,
-) => Pick<CatalogueEntry, 'defaults' | 'source' | 'providers'> | undefined;
+) => Pick<CatalogueEntry, 'defaults' | 'source' | 'providers' | 'accumulates'> | undefined;
 
 export const SETTINGS_KEY = 'windy-plugin-second-layer-overlay:settings';
 
@@ -102,6 +109,19 @@ export function withAddedLayer(settings: StoredSettings, overlay: OverlayId): St
     };
 }
 
+// The layer ends up at `index` of the new stack, with the other layers keeping their order.
+export function withMovedLayer(
+    settings: StoredSettings,
+    id: string,
+    index: number,
+): StoredSettings {
+    if (!settings.stack.includes(id)) {
+        return settings;
+    }
+    const others = settings.stack.filter(layerId => layerId !== id);
+    return { ...settings, stack: [...others.slice(0, index), id, ...others.slice(index)] };
+}
+
 export function withLayer(
     settings: StoredSettings,
     id: string,
@@ -121,15 +141,27 @@ export function resolvePattern(
     override: PatternOverride | undefined,
 ): PatternSet {
     const { defaults, source } = entry;
-    const color = override?.color ?? defaults.color;
-    const thresholds =
-        'categories' in source
-            ? defaults.thresholds.map(({ from, density }, index) => ({
-                  from,
-                  density: override?.densities?.[index] ?? density,
-              }))
-            : (override?.thresholds ?? defaults.thresholds).map(threshold => ({ ...threshold }));
-    return { color, thresholds: sortedUniqueByFrom(thresholds) };
+    const { colorTransition } = defaults;
+    if ('categories' in source) {
+        return {
+            thresholds: defaults.thresholds.map(({ from, density }, index) => ({
+                from,
+                density: override?.densities?.[index] ?? density,
+            })),
+            colorStops: defaults.colorStops.map(({ from, color }, index) => ({
+                from,
+                color: override?.colors?.[index] ?? color,
+            })),
+            colorTransition,
+        };
+    }
+    const thresholds = override?.thresholds ?? defaults.thresholds;
+    const colorStops = override?.colorStops ?? defaults.colorStops;
+    return {
+        thresholds: sortedUniqueByFrom(thresholds).map(threshold => ({ ...threshold })),
+        colorStops: sortedUniqueByFrom(colorStops).map(stop => ({ ...stop })),
+        colorTransition,
+    };
 }
 
 function readStack(
@@ -185,15 +217,20 @@ function parseLayer(
     if (!entry) {
         return undefined;
     }
-    const categoryCount = 'categories' in entry.source ? entry.source.categories.length : undefined;
     return definedOnly({
         overlay: overlay as OverlayId,
         pattern: nonEmpty(
             field(raw, 'pattern', path, (value, at) =>
-                isRecord(value) ? parsePatternOverride(value, categoryCount, at) : undefined,
+                isRecord(value) ? parsePatternOverride(value, entry, at) : undefined,
             ),
         ),
         source: field(raw, 'source', path, value => parseSource(value, entry.providers, levels)),
+        accumulationHours: field(raw, 'accumulationHours', path, value =>
+            entry.accumulates && isAccumulationDuration(value) ? value : undefined,
+        ),
+        hidesBelow: field(raw, 'hidesBelow', path, value =>
+            typeof value === 'boolean' ? value : undefined,
+        ),
     });
 }
 
@@ -212,23 +249,43 @@ function parseSource(
 
 function parsePatternOverride(
     raw: Record<string, unknown>,
-    categoryCount: number | undefined,
+    entry: NonNullable<ReturnType<EntryLookup>>,
     path: string,
 ): PatternOverride {
+    const categoryCount = 'categories' in entry.source ? entry.source.categories.length : undefined;
+    const thresholds = field(raw, 'thresholds', path, value =>
+        categoryCount === undefined && isThresholdList(value)
+            ? value.map(({ from, density }) => ({ from, density }))
+            : undefined,
+    );
+    const colorStops = field(raw, 'colorStops', path, value =>
+        categoryCount === undefined && isColorStopList(value)
+            ? value.map(({ from, color }) => ({ from, color }))
+            : undefined,
+    );
+    const colors = field(raw, 'colors', path, value =>
+        categoryCount !== undefined && isColorList(value, categoryCount) ? [...value] : undefined,
+    );
+    // Earlier versions stored one colour for the whole pattern.
+    const singleColor = field(raw, 'color', path, value => (isColor(value) ? value : undefined));
+    const lowest = (thresholds ?? entry.defaults.thresholds)[0]?.from ?? 0;
     return definedOnly({
-        color: field(raw, 'color', path, value =>
-            typeof value === 'string' && COLOR_PATTERN.test(value) ? value : undefined,
-        ),
-        thresholds: field(raw, 'thresholds', path, value =>
-            categoryCount === undefined && isThresholdList(value)
-                ? value.map(({ from, density }) => ({ from, density }))
-                : undefined,
-        ),
+        thresholds,
+        colorStops:
+            colorStops ??
+            (singleColor && categoryCount === undefined
+                ? [{ from: lowest, color: singleColor }]
+                : undefined),
         densities: field(raw, 'densities', path, value =>
             categoryCount !== undefined && isDensityList(value, categoryCount)
                 ? [...value]
                 : undefined,
         ),
+        colors:
+            colors ??
+            (singleColor && categoryCount !== undefined
+                ? Array.from({ length: categoryCount }, () => singleColor)
+                : undefined),
     });
 }
 
@@ -251,13 +308,30 @@ function field<T>(
     return parsed;
 }
 
+// A pattern without thresholds draws nothing, which a cleared pattern means to.
 function isThresholdList(value: unknown): value is Threshold[] {
+    return (
+        Array.isArray(value) &&
+        value.length <= MAX_THRESHOLDS &&
+        value.every(t => isRecord(t) && isFiniteNumber(t.from) && isDensity(t.density))
+    );
+}
+
+function isColorStopList(value: unknown): value is ColorStop[] {
     return (
         Array.isArray(value) &&
         value.length >= 1 &&
         value.length <= MAX_THRESHOLDS &&
-        value.every(t => isRecord(t) && isFiniteNumber(t.from) && isDensity(t.density))
+        value.every(stop => isRecord(stop) && isFiniteNumber(stop.from) && isColor(stop.color))
     );
+}
+
+function isColorList(value: unknown, count: number): value is string[] {
+    return Array.isArray(value) && value.length === count && value.every(isColor);
+}
+
+function isColor(value: unknown): value is string {
+    return typeof value === 'string' && COLOR_PATTERN.test(value);
 }
 
 function isDensityList(value: unknown, count: number): value is number[] {

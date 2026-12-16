@@ -2,11 +2,28 @@ import { BAYER_8X8, isDithered } from './bayer';
 import type { Metric } from '@windy/Metric';
 import type { MetricItem } from '@windy/d.ts.files/Metric.d';
 
-// A pixel whose value is > `from` gets this density; below every threshold there is no pattern.
+// A pixel whose value is > `from` gets this density; below every threshold there is no pattern. A
+// lone threshold applies to every value, as a lone colour stop colours every value.
 export type Threshold = { from: number /* base units */; density: number /* 0..1 */ };
 
-// One dither pattern: its thresholds and the colour its cells are drawn in.
-export type PatternSet = { thresholds: Threshold[]; color: string /* '#rrggbb' */ };
+// The pattern's colour at `from`.
+export type ColorStop = { from: number /* base units */; color: string /* '#rrggbb' */ };
+
+// Numeric patterns blend their colours between the stops, as Windy's colour scales do, and hold
+// the end colours beyond them. Categorical ones colour each category whole: a value above a stop
+// takes its colour, as with thresholds.
+export type ColorTransition = 'blend' | 'step';
+
+// One dither pattern: where it is drawn how densely, and in which colours. The two combine per
+// value, so a single colour stop colours every value.
+export type PatternSet = {
+    thresholds: Threshold[];
+    colorStops: ColorStop[];
+    colorTransition: ColorTransition;
+};
+
+// A row of a pattern's settings, which applies from its value on.
+type ValueRow = { from: number };
 
 // Forward and reverse conversion between base units and one display unit.
 export interface UnitConversion {
@@ -15,8 +32,9 @@ export interface UnitConversion {
     precision: number;
 }
 
-// The shader's uniform arrays hold this many thresholds per pattern.
-export const MAX_THRESHOLDS = 16;
+// Enough for every stop of Windy's colour scales next to a legend's lines, while the editor stays
+// usable and the 256 passthrough levels can still tell the bands apart.
+export const MAX_THRESHOLDS = 64;
 
 export const DEFAULT_COLOR = '#ffffff';
 
@@ -44,11 +62,17 @@ const LINEARITY_PROBES: ReadonlyArray<number> = [2, 0.37, 1000];
 
 const RELATIVE_TOLERANCE = 1e-9;
 
-// The density the shader draws at `value`, as a function the tests can run: patternShader.ts loops
-// over the same sorted thresholds and keeps the last one below the value.
+// The threshold applying to `value`: the last one below it, or the lone one.
+export function thresholdAt(
+    thresholds: ReadonlyArray<Threshold>,
+    value: number,
+): Threshold | undefined {
+    const sorted = sortedUniqueByFrom(thresholds);
+    return sorted.length === 1 ? sorted[0] : sorted.filter(({ from }) => from < value).at(-1);
+}
+
 export function densityAt(thresholds: ReadonlyArray<Threshold>, value: number): number {
-    const below = sortedUniqueByFrom(thresholds).filter(({ from }) => from < value);
-    return below.at(-1)?.density ?? 0;
+    return thresholdAt(thresholds, value)?.density ?? 0;
 }
 
 // Each legend step adds one of the Bayer matrix's 64 cells.
@@ -138,30 +162,35 @@ export function unitSuffix(metric: Metric): string {
 
 // Rows that would display the same value as the edited row collapse into it, so no two rows
 // read the same.
-export function withThresholdValue(
-    thresholds: ReadonlyArray<Threshold>,
+export function withRowValue<T extends ValueRow>(
+    rows: ReadonlyArray<T>,
     index: number,
     display: number,
     conversion: UnitConversion,
-): Threshold[] {
-    const edited = { ...thresholds[index], from: toBase(conversion, display) };
+): T[] {
+    const edited = { ...rows[index], from: toBase(conversion, display) };
     const shown = toDisplay(conversion, edited.from);
-    const others = thresholds.filter(
-        (threshold, i) => i !== index && toDisplay(conversion, threshold.from) !== shown,
+    const others = rows.filter(
+        (row, i) => i !== index && toDisplay(conversion, row.from) !== shown,
     );
     return sortedUniqueByFrom([...others, edited]);
 }
 
-// The new row continues the last step in display units, so it lands on a value the user could
-// have typed. Nothing is added where the unit has no higher value to offer: Beaufort's reverse
-// table ends at 32.6 m/s, which already reads "above 11".
-export function withAddedThreshold(
-    thresholds: ReadonlyArray<Threshold>,
+// The new row copies the last one and continues its step in display units, so it lands on a value
+// the user could have typed; an empty list starts with `first`. Nothing is added where the unit
+// has no higher value to offer: Beaufort's reverse table ends at 32.6 m/s, which already reads
+// "above 11".
+export function withAddedRow<T extends ValueRow>(
+    rows: ReadonlyArray<T>,
     conversion: UnitConversion,
-): Threshold[] {
-    const sorted = sortedUniqueByFrom(thresholds);
+    first: T,
+): T[] {
+    const sorted = sortedUniqueByFrom(rows);
     const last = sorted.at(-1);
-    if (!last || sorted.length >= MAX_THRESHOLDS) {
+    if (!last) {
+        return [{ ...first }];
+    }
+    if (sorted.length >= MAX_THRESHOLDS) {
         return sorted;
     }
     const previous = sorted.at(-2);
@@ -172,16 +201,11 @@ export function withAddedThreshold(
         conversion.precision,
     );
     const from = toBase(conversion, next);
-    return toDisplay(conversion, from) > lastShown
-        ? [...sorted, { from, density: last.density }]
-        : sorted;
+    return toDisplay(conversion, from) > lastShown ? [...sorted, { ...last, from }] : sorted;
 }
 
-// The last row is kept, because adding a row steps from the last one.
-export function withoutThreshold(thresholds: ReadonlyArray<Threshold>, index: number): Threshold[] {
-    return sortedUniqueByFrom(
-        thresholds.length <= 1 ? thresholds : thresholds.filter((_, i) => i !== index),
-    );
+export function withoutRow<T extends ValueRow>(rows: ReadonlyArray<T>, index: number): T[] {
+    return sortedUniqueByFrom(rows.filter((_, i) => i !== index));
 }
 
 export function withDensity(
@@ -193,6 +217,14 @@ export function withDensity(
         i === index ? { ...threshold, density } : threshold,
     );
     return sortedUniqueByFrom(edited);
+}
+
+export function withStopColor(
+    stops: ReadonlyArray<ColorStop>,
+    index: number,
+    color: string,
+): ColorStop[] {
+    return stops.map((stop, i) => (i === index ? { ...stop, color } : stop));
 }
 
 // Densities are edited as the number of the Bayer matrix's 64 cells they draw, so that each value
@@ -209,9 +241,9 @@ export function densityToCells(density: number): number {
 
 // Ascending, and of rows with equal `from` only the last one is kept: they would apply to exactly
 // the same values, and the last one is the most recently edited or added.
-export function sortedUniqueByFrom(thresholds: ReadonlyArray<Threshold>): Threshold[] {
-    const sorted = [...thresholds].sort((a, b) => a.from - b.from);
-    return sorted.filter((threshold, i) => sorted[i + 1]?.from !== threshold.from);
+export function sortedUniqueByFrom<T extends ValueRow>(rows: ReadonlyArray<T>): T[] {
+    const sorted = [...rows].sort((a, b) => a.from - b.from);
+    return sorted.filter((row, i) => sorted[i + 1]?.from !== row.from);
 }
 
 function approxEqual(a: number, b: number): boolean {

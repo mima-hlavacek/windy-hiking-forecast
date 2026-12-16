@@ -9,7 +9,7 @@ import type {
 } from '@windy/d.ts.files/interpolatorTypes.d';
 import type { FullRenderParameters, LatLon } from '@windy/interfaces.d';
 import type { ReadyTile } from '@windy/tileHelpers';
-import type { LayerSource } from './layerSource';
+import type { ForecastSource } from './layerSource';
 import type { NoDataRule, ValueRange } from './passthrough';
 import type { PatternTile } from './patternShader';
 import type { PatternSet } from './thresholds';
@@ -40,7 +40,7 @@ export default class DitherTileSource {
         renderKey: string,
         private readonly params: FullRenderParameters,
         private readonly noData: NoDataRule,
-        readonly source: LayerSource,
+        readonly source: ForecastSource,
         public pattern: PatternSet,
         repaint: () => void,
     ) {

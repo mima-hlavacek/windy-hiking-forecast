@@ -9,6 +9,10 @@ export interface LayerSource {
     level: LevelId;
 }
 
+export interface ForecastSource extends LayerSource {
+    accumulationHours?: number;
+}
+
 // What time a forecast step's value describes: the moment of the step (temperature, cloud cover),
 // the period that ends at the step (rain totals, maximum gusts), the period that starts at it (the
 // daily layers Windy switches by day, whose steps are at 00:00 UTC), or no particular time (the
@@ -98,8 +102,12 @@ export function modelOptions(
         .map(({ product }) => product);
 }
 
-export function sameSource(a: LayerSource, b: LayerSource): boolean {
-    return a.product === b.product && a.level === b.level;
+export function sameSource(a: ForecastSource, b: ForecastSource): boolean {
+    return (
+        a.product === b.product &&
+        a.level === b.level &&
+        a.accumulationHours === b.accumulationHours
+    );
 }
 
 // The first step at or after `timestamp`, if the period it ends contains `timestamp`. A period is

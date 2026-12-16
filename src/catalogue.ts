@@ -1,3 +1,4 @@
+import colors from '@windy/colors';
 import layers from '@windy/layers';
 import { getAvailableLevels } from '@windy/levelUtils';
 import metrics from '@windy/metrics';
@@ -7,9 +8,11 @@ import products from '@windy/products';
 import { createFullRenderingParams } from '@windy/renderUtils';
 import { levelsData, overlays as menuOrder } from '@windy/rootScope';
 import { t } from '@windy/trans';
+import { accumulationDurationLabel, accumulationStart } from './accumulation';
 import { categoryBounds } from './categoryBounds';
 import { effectiveLevel, forecastTime, modelOptions } from './layerSource';
 import { noDataRuleOf } from './passthrough';
+import { windyColorScale } from './scaleColors';
 import {
     CLOUD_THRESHOLDS,
     DEFAULT_COLOR,
@@ -20,6 +23,7 @@ import {
     metricIsInvertible,
 } from './thresholds';
 import type { Calendar } from '@windy/Calendar';
+import type { Color, ColorIdent } from '@windy/Color';
 import type { Layer, Layers } from '@windy/Layer';
 import type { Metric } from '@windy/Metric';
 import type { Renderers } from '@windy/Renderer';
@@ -29,8 +33,9 @@ import type { DiscreteLegend, Legend } from '@windy/d.ts.files/legends.d';
 import type { FullRenderParameters, WeatherParameters } from '@windy/interfaces.d';
 import type { ColorGradient, LoadedTranslations } from '@windy/types';
 import type { SearchRange } from './categoryBounds';
-import type { LayerSource, LevelId, ProductId, ValueTime } from './layerSource';
+import type { ForecastSource, LayerSource, LevelId, ProductId, ValueTime } from './layerSource';
 import type { NoDataRule } from './passthrough';
+import type { ColorScale } from './scaleColors';
 import type { PatternSet, Threshold } from './thresholds';
 
 export type OverlayId = keyof typeof overlays;
@@ -50,12 +55,15 @@ export interface CatalogueEntry {
     noData: NoDataRule;
     source: PatternSource;
     defaults: PatternSet;
+    // Windy's colour scale over the same values, null where the overlay has none.
+    colorScale: ColorScale | null;
     providers: ReadonlyArray<ProductId>;
     hasLevels: boolean;
+    accumulates: boolean;
     valueTime: ValueTime;
 }
 
-type PatternDefinition = Pick<CatalogueEntry, 'source' | 'defaults'>;
+type PatternDefinition = Pick<CatalogueEntry, 'source' | 'defaults' | 'colorScale'>;
 
 type AnyOverlay = (typeof overlays)[OverlayId];
 
@@ -71,12 +79,11 @@ const EXCLUDED_OVERLAYS: ReadonlyArray<OverlayId> = ['ccl', 'ptype'];
 // as rain so they align over radar and satellite too.
 const PERIOD_END_OVERLAYS: ReadonlyArray<OverlayId> = ['rain', 'clouds', 'gust', 'thunder'];
 
-// Renderers that draw Windy's standard data tiles from the selected time alone, with what a step's
-// value describes in their layers. The accumulations and levels-range renderers draw such tiles
-// too, but their tiles also depend on an accumulation period or an altitude range, which the plugin
-// doesn't offer.
+// Renderers that draw Windy's standard data tiles, with how they select a forecast step.
+// Accumulation tiles start at the selected step and also need a window duration.
 const TILE_RENDERER_VALUE_TIMES = {
     tileLayer: 'instant',
+    accumulations: 'instant',
     fireDanger: 'instant',
     daySwitcher: 'periodStart',
     noUserControl: 'timeless',
@@ -92,6 +99,7 @@ interface DataLayer {
 
 // Windy's clouds overlay names rain as its metric, but its passthrough value is cloud cover.
 // The separate rain tiles expose the same 3-hour rain amount as a passthrough value of their own.
+// Neither overlay's own colour scale fits that value, so each names the scale that does.
 const BUILT_IN_PATTERNS: Partial<
     Record<
         OverlayId,
@@ -99,11 +107,22 @@ const BUILT_IN_PATTERNS: Partial<
             metric: MetricIdent;
             thresholds: ReadonlyArray<Threshold>;
             color: string;
+            colorScale: ColorIdent;
         }
     >
 > = {
-    clouds: { metric: 'clouds', thresholds: CLOUD_THRESHOLDS, color: DEFAULT_COLOR },
-    rain: { metric: 'rain', thresholds: RAIN_THRESHOLDS, color: DEFAULT_RAIN_COLOR },
+    clouds: {
+        metric: 'clouds',
+        thresholds: CLOUD_THRESHOLDS,
+        color: DEFAULT_COLOR,
+        colorScale: 'clouds',
+    },
+    rain: {
+        metric: 'rain',
+        thresholds: RAIN_THRESHOLDS,
+        color: DEFAULT_RAIN_COLOR,
+        colorScale: 'rain',
+    },
 };
 
 const MIN_LEGEND_LINES = 2;
@@ -147,8 +166,18 @@ export function effectiveSource(
 // The model and level the base overlay is drawn from. An overlay without levels is drawn at the
 // surface, whatever the store's level: under the turbulence and icing overlays the store keeps the
 // level chosen before, which those overlays don't use.
-export function baseSource({ overlay, product, level }: WeatherParameters): LayerSource {
-    return { product, level: overlays[overlay as OverlayId].hasMoreLevels ? level : 'surface' };
+export function baseSource({
+    overlay,
+    product,
+    level,
+    acRange,
+}: WeatherParameters): ForecastSource {
+    const definition = overlays[overlay as OverlayId];
+    return {
+        product,
+        level: definition.hasMoreLevels ? level : 'surface',
+        accumulationHours: definition.isAccu ? Math.floor(acRange) : undefined,
+    };
 }
 
 // The model and level of the wind that a particle layer shows: the layer's own `product` and
@@ -166,23 +195,30 @@ export function particleSource(
     };
 }
 
-// Null when the source's model has no forecast for `timestamp`. Windy draws the step nearest to the
-// time it is given, so passing a step's own time draws that step.
+// Null when the model cannot supply the requested step or the full accumulation window.
 export async function resolveRenderParams(
     entry: CatalogueEntry,
     base: WeatherParameters,
-    source: LayerSource,
+    source: ForecastSource,
     timestamp: number,
 ): Promise<FullRenderParameters | null> {
+    const { accumulationHours } = source;
     const [calendar, baseCalendar] = await Promise.all([
         calendarOf(source.product),
-        calendarOf(base.product),
+        accumulationHours === undefined ? calendarOf(base.product) : undefined,
     ]);
     if (!calendar) {
         return null;
     }
-    const baseSteps = baseCalendar?.timestamps ?? null;
-    const time = forecastTime(calendar.timestamps, timestamp, baseSteps, entry.valueTime);
+    const time =
+        accumulationHours === undefined
+            ? forecastTime(
+                  calendar.timestamps,
+                  timestamp,
+                  baseCalendar?.timestamps ?? null,
+                  entry.valueTime,
+              )
+            : accumulationStart(calendar, timestamp, accumulationHours);
     if (time === null) {
         return null;
     }
@@ -190,6 +226,7 @@ export async function resolveRenderParams(
     // its tiles are loaded from.
     const weather = {
         ...toWeatherParams(base),
+        acRange: accumulationHours ?? base.acRange,
         overlay: entry.overlay,
         product: source.product,
         level: source.level,
@@ -226,12 +263,16 @@ export function shortLevelLabel(level: LevelId): string {
     return level === 'surface' ? t.SFC : levelsData[level][0];
 }
 
-// Names what sets a source apart from the base layer's, e.g. " · GFS · 850hPa", so that two picker
-// rows of the same overlay can be told apart. Short, because the picker is one line per row.
-export function sourceSuffix(source: LayerSource, base: LayerSource): string {
+// Picker rows always name the accumulation duration and include a model or level that differs
+// from the base layer's.
+export function sourceSuffix(source: ForecastSource, base: ForecastSource): string {
     const model = source.product === base.product ? [] : [products[source.product].modelName];
     const level = source.level === base.level ? [] : [shortLevelLabel(source.level)];
-    return [...model, ...level].map(part => ` · ${part}`).join('');
+    const duration =
+        source.accumulationHours === undefined
+            ? []
+            : [accumulationDurationLabel(source.accumulationHours)];
+    return [...model, ...level, ...duration].map(part => ` · ${part}`).join('');
 }
 
 function catalogueEntry(id: OverlayId): CatalogueEntry | null {
@@ -246,21 +287,31 @@ function catalogueEntry(id: OverlayId): CatalogueEntry | null {
         return null;
     }
     const defines = layers[layer].renderParams?.shaderDefines ?? [];
-    const name = overlay.getName(id === 'rain');
-    const variantName =
-        overlay.trans === 'INTERSUCHO_DFM' ? overlay.getName(true) : overlay.shortname;
     return {
         overlay: id,
         layer,
-        name: variantName && variantName !== name ? `${name} ${variantName}` : name,
+        name: entryName(id, overlay),
         noData: noDataRuleOf(defines),
         ...patterns,
         providers: overlay2product[id] ?? [],
         hasLevels: overlay.hasMoreLevels ?? false,
+        accumulates: renderer === 'accumulations',
         valueTime: PERIOD_END_OVERLAYS.includes(id)
             ? 'periodEnd'
             : TILE_RENDERER_VALUE_TIMES[renderer],
     };
+}
+
+// Overlays named like others, such as the extreme forecast's temperature, carry a `fullname`, as
+// in Windy's colour editor. Windy builds it before the user's language loads, so it stays English.
+function entryName(id: OverlayId, overlay: AnyOverlay): string {
+    if (overlay.fullname) {
+        return overlay.fullname;
+    }
+    const name = overlay.getName(id === 'rain');
+    const variantName =
+        overlay.trans === 'INTERSUCHO_DFM' ? overlay.getName(true) : overlay.shortname;
+    return variantName && variantName !== name ? `${name} ${variantName}` : name;
 }
 
 // Aliases such as `swell` (of `swell1`) carry another overlay's ident.
@@ -294,10 +345,8 @@ function overlayPatterns(id: OverlayId, overlay: AnyOverlay): PatternDefinition 
         return metricIsInvertible(builtInMetric)
             ? {
                   source: { metric: builtInMetric },
-                  defaults: {
-                      thresholds: builtIn.thresholds.map(threshold => ({ ...threshold })),
-                      color: builtIn.color,
-                  },
+                  defaults: singleColorPattern(builtIn.thresholds, builtIn.color),
+                  colorScale: windyColorScale(colors[builtIn.colorScale]),
               }
             : null;
     }
@@ -307,9 +356,14 @@ function overlayPatterns(id: OverlayId, overlay: AnyOverlay): PatternDefinition 
     if (!metric || !legend) {
         return null;
     }
-    return legend.isDiscrete
+    const pattern = legend.isDiscrete
         ? categoricalPattern(id, overlay, metric, legend)
         : scalarPattern(metric, legend);
+    // Undefined at runtime for overlays without a colour scale.
+    const overlayColor = overlay.overlayColor as Color | undefined;
+    return (
+        pattern && { ...pattern, colorScale: overlayColor ? windyColorScale(overlayColor) : null }
+    );
 }
 
 // Discrete legends name their categories but carry no values, so each category's bound is found
@@ -319,7 +373,7 @@ function categoricalPattern(
     overlay: AnyOverlay,
     metric: Metric,
     legend: DiscreteLegend,
-): PatternDefinition | null {
+): Omit<PatternDefinition, 'colorScale'> | null {
     const keys = legend.labels.map(([key]) => key);
     const range = gradientRange(overlay.overlayColor?.defaultColorGradient ?? []);
     const bounds =
@@ -336,21 +390,37 @@ function categoricalPattern(
     const categories = keys.map((key, i) => ({ key, bound: bounds[i] }));
     return {
         source: { categories },
-        defaults: { thresholds: categoryThresholds(bounds), color: DEFAULT_COLOR },
+        defaults: {
+            thresholds: categoryThresholds(bounds),
+            colorStops: bounds.map(from => ({ from, color: DEFAULT_COLOR })),
+            colorTransition: 'step',
+        },
     };
 }
 
-function scalarPattern(metric: Metric, legend: Legend): PatternDefinition | null {
+function scalarPattern(
+    metric: Metric,
+    legend: Legend,
+): Omit<PatternDefinition, 'colorScale'> | null {
     if (legend.lines.length < MIN_LEGEND_LINES || !metricIsInvertible(metric)) {
         return null;
     }
     // The base-value column: the per-unit label columns aren't always numbers (`1.5k`, `FL150`).
     return {
         source: { metric },
-        defaults: {
-            thresholds: legendThresholds(legend.lines.map(line => line[0])),
-            color: DEFAULT_COLOR,
-        },
+        defaults: singleColorPattern(
+            legendThresholds(legend.lines.map(line => line[0])),
+            DEFAULT_COLOR,
+        ),
+    };
+}
+
+// The single stop sits at the lowest threshold, so it doesn't widen the value range on its own.
+function singleColorPattern(thresholds: ReadonlyArray<Threshold>, color: string): PatternSet {
+    return {
+        thresholds: thresholds.map(threshold => ({ ...threshold })),
+        colorStops: [{ from: thresholds[0]?.from ?? 0, color }],
+        colorTransition: 'blend',
     };
 }
 

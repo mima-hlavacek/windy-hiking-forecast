@@ -5,7 +5,7 @@ import { passthroughRange } from './passthrough';
 import { PatternShader } from './patternShader';
 import type { WeatherParameters } from '@windy/interfaces.d';
 import type { CatalogueEntry } from './catalogue';
-import type { LayerSource } from './layerSource';
+import type { ForecastSource } from './layerSource';
 import type { PatternSet } from './thresholds';
 
 interface OrderedLayers {
@@ -21,14 +21,24 @@ interface LoadingSource {
 
 interface LayerSlot {
     revision: number;
+    hidesBelow: boolean;
     visible?: DitherTileSource;
     loading?: LoadingSource;
 }
 
-export type LayerNotice = 'Not available for this time' | 'Could not load this layer';
+export type LayerNotice =
+    | 'Not available for this time'
+    | 'Accumulation window unavailable at this time'
+    | 'Could not load this layer';
 
 // Above the land/sea mask so a pattern can show wherever it has data, below the basemap labels.
 const PATTERN_BUCKET = (layerOrder.LANDMASK_SEAMASK + layerOrder.BASE_MAP) / 2;
+
+// Every other layer of the stack, counted from the top, fills the dither matrix from its other
+// end (see `fillRank`). The legends follow the same rule.
+export function fillsFromTop(stackIndex: number): boolean {
+    return stackIndex % 2 === 1;
+}
 
 export default class DitherStackLayer extends L.Layer {
     private readonly shaderLayerId = `dither-stack-${Math.random().toString(36).slice(2)}`;
@@ -52,7 +62,9 @@ export default class DitherStackLayer extends L.Layer {
 
     setOrder(ids: ReadonlyArray<string>): void {
         const previous = this.idToSlot;
-        this.idToSlot = new Map(ids.map(id => [id, previous.get(id) ?? { revision: 0 }]));
+        this.idToSlot = new Map(
+            ids.map(id => [id, previous.get(id) ?? { revision: 0, hidesBelow: true }]),
+        );
         for (const [id, slot] of previous) {
             if (!this.idToSlot.has(id)) {
                 clearSlot(slot);
@@ -70,8 +82,9 @@ export default class DitherStackLayer extends L.Layer {
     async sync(
         id: string,
         entry: CatalogueEntry,
-        source: LayerSource,
+        source: ForecastSource,
         pattern: PatternSet,
+        hidesBelow: boolean,
         base: WeatherParameters,
         timestamp: number,
     ): Promise<LayerNotice | null | undefined> {
@@ -79,6 +92,10 @@ export default class DitherStackLayer extends L.Layer {
         const slot = this.idToSlot.get(id);
         if (!map || !slot) {
             return undefined;
+        }
+        if (slot.hidesBelow !== hidesBelow) {
+            slot.hidesBelow = hidesBelow;
+            this.repaint();
         }
         const revision = ++slot.revision;
         const isCurrent = () => this.idToSlot.get(id) === slot && slot.revision === revision;
@@ -90,7 +107,9 @@ export default class DitherStackLayer extends L.Layer {
             if (!params) {
                 clearSlot(slot);
                 this.repaint();
-                return 'Not available for this time';
+                return entry.accumulates
+                    ? 'Accumulation window unavailable at this time'
+                    : 'Not available for this time';
             }
 
             const renderKey = [
@@ -181,16 +200,21 @@ export default class DitherStackLayer extends L.Layer {
                 const mapZoom = map.getZoom();
                 const zoom = tileZoom(mapZoom);
                 const bounds = map.getTileBounds(zoom);
-                const layers = Array.from(this.idToSlot.values()).flatMap(({ visible }) =>
-                    visible
-                        ? [
-                              {
-                                  pattern: visible.pattern,
-                                  valueRange: visible.valueRange,
-                                  tiles: visible.tilesAt(bounds, zoom),
-                              },
-                          ]
-                        : [],
+                // Parity counts every layer of the stack, so a layer's cells don't change while
+                // another one is unavailable.
+                const layers = Array.from(this.idToSlot.values()).flatMap(
+                    ({ visible, hidesBelow }, index) =>
+                        visible
+                            ? [
+                                  {
+                                      pattern: visible.pattern,
+                                      valueRange: visible.valueRange,
+                                      hidesBelow,
+                                      fillsFromTop: fillsFromTop(index),
+                                      tiles: visible.tilesAt(bounds, zoom),
+                                  },
+                              ]
+                            : [],
                 );
                 shader?.prepare(modelViewProjectionMatrix, layers, mapZoom);
             },
