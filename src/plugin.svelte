@@ -279,9 +279,10 @@
     import { map } from '@windy/map';
     import metrics from '@windy/metrics';
     import overlays from '@windy/overlays';
+    import plugins from '@windy/plugins';
     import { createFullRenderingParams } from '@windy/renderUtils';
     import { levels } from '@windy/rootScope';
-    import { singleclick } from '@windy/singleclick';
+    import { register, singleclick } from '@windy/singleclick';
     import storage from '@windy/storage';
     import store from '@windy/store';
     import { wind2obj } from '@windy/utils';
@@ -302,6 +303,7 @@
     import { createPickerRows } from './pickerRows';
     import { STACK_EXAMPLES, withExample } from './examples';
     import config from './pluginConfig';
+    import { mayReclaimHighPriority, openListenerAt } from './singleclickSlots';
     import {
         SETTINGS_KEY,
         parseSettings,
@@ -321,6 +323,8 @@
         RGBNumValues,
     } from '@windy/d.ts.files/interpolatorTypes.d';
     import type { FullRenderParameters, LatLon, WeatherParameters } from '@windy/interfaces.d';
+    import type { PluginIdent } from '@windy/Plugin';
+    import type { SingleClickParams } from '@windy/d.ts.files/singleclick.d';
     import type { CatalogueEntry, OverlayId } from './catalogue';
     import type { StackExample } from './examples';
     import type { LayerNotice } from './DitherStackLayer';
@@ -441,7 +445,8 @@
         stackLayer.addTo(map);
         rememberBaseOverlay();
 
-        singleclick.on(name, showPickerData);
+        singleclick.on(name, handleMapClick);
+        bcast.on('pluginClosed', reclaimHighPriority);
         bcast.on('redrawFinished', handleRedrawFinished);
         bcast.on('metricChanged', handleMetricChanged);
         store.on('numDirection', refreshOpenPicker);
@@ -458,7 +463,8 @@
         isMounted = false;
         pickerAbort?.abort();
         pickerAbort = null;
-        singleclick.off(name, showPickerData);
+        singleclick.off(name, handleMapClick);
+        bcast.off('pluginClosed', reclaimHighPriority);
         bcast.off('redrawFinished', handleRedrawFinished);
         bcast.off('metricChanged', handleMetricChanged);
         store.off('numDirection', refreshOpenPicker);
@@ -854,6 +860,25 @@
             storage.put(SETTINGS_KEY, next);
         } catch (error) {
             console.warn('Second Layer Overlay: could not save settings', error);
+        }
+    }
+
+    // The plugin stands in for Windy's weather picker, which yields to a map layer listening at low
+    // priority, as the flight tracker does for its planes. An external plugin can only listen at
+    // high priority, ahead of such a layer, so it hands the layer its clicks.
+    function handleMapClick(click: SingleClickParams) {
+        const layerListener = openListenerAt(Object.values(plugins), 'low', name);
+        if (layerListener) {
+            singleclick.emit(layerListener, click);
+        } else {
+            showPickerData(click);
+        }
+    }
+
+    function reclaimHighPriority() {
+        if (mayReclaimHighPriority(Object.values(plugins), name)) {
+            // Windy registers an external plugin under its name, which its types leave out.
+            register(name as PluginIdent, 'high');
         }
     }
 

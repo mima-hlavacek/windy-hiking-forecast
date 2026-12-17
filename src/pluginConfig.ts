@@ -2,7 +2,7 @@ import type { ExternalPluginConfig } from '@windy/interfaces';
 
 const config: ExternalPluginConfig = {
     name: 'windy-plugin-second-layer-overlay',
-    version: '0.1.8',
+    version: '0.1.9',
     icon: '☰',
     title: 'Stacked Layers',
     description: 'Draw multiple weather layers as an overlay. Example: View rain over clouds over temperature to have a complete overview whether to go outside or read a book. Another example: View clouds in the flight tracker.',
