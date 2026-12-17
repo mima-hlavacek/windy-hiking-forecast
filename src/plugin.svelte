@@ -274,7 +274,7 @@
 <script lang="ts">
     import bcast from '@windy/broadcast';
     import { getDirFunction } from '@windy/format';
-    import { getLatLonInterpolatorSync } from '@windy/interpolator';
+    import { getLatLonInterpolator, getLatLonInterpolatorSync } from '@windy/interpolator';
     import layers from '@windy/layers';
     import { map } from '@windy/map';
     import metrics from '@windy/metrics';
@@ -1024,15 +1024,18 @@
         abort: AbortController,
         params?: FullRenderParameters,
     ): Promise<InterpolatorPossibleReturns> {
-        const interpolator = ensureInterpolator();
+        const interpolator = await ensureInterpolator();
         return interpolator ? interpolator(latLon, abort, params) : null;
     }
 
-    // The open renderer's interpolator, which throws while its renderer isn't initialized yet.
-    function ensureInterpolator(): CoordsInterpolationFun | null {
+    // The open renderer's interpolator. Client 52 creates it synchronously and throws while the
+    // renderer isn't initialized yet; earlier clients only offer the asynchronous getter.
+    async function ensureInterpolator(): Promise<CoordsInterpolationFun | null> {
         if (!cachedInterpolator) {
             try {
-                cachedInterpolator = getLatLonInterpolatorSync();
+                cachedInterpolator = getLatLonInterpolatorSync
+                    ? getLatLonInterpolatorSync()
+                    : await getLatLonInterpolator();
             } catch {
                 cachedInterpolator = null;
             }

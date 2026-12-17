@@ -1,4 +1,5 @@
 import layerOrder from '@windy/layerOrder';
+import { layerOrder as mapLayerOrder } from '@windy/map';
 import { resolveRenderParams } from './catalogue';
 import DitherTileSource, { tileZoom } from './DitherTileSource';
 import { passthroughRange } from './passthrough';
@@ -31,8 +32,11 @@ export type LayerNotice =
     | 'Accumulation window unavailable at this time'
     | 'Could not load this layer';
 
+// Clients before 52 keep the draw-order buckets in `@windy/map`, 52 in a module of its own.
+const { LANDMASK_SEAMASK, BASE_MAP } = layerOrder ?? mapLayerOrder;
+
 // Above the land/sea mask so a pattern can show wherever it has data, below the basemap labels.
-const PATTERN_BUCKET = (layerOrder.LANDMASK_SEAMASK + layerOrder.BASE_MAP) / 2;
+const PATTERN_BUCKET = (LANDMASK_SEAMASK + BASE_MAP) / 2;
 
 // Every other layer of the stack, counted from the top, fills the dither matrix from its other
 // end (see `fillRank`). The legends follow the same rule.
