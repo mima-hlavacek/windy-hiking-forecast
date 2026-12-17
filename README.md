@@ -16,6 +16,9 @@ set the dither density, and colour stops set the colour, blended between them as
 scales. A lone threshold or stop applies to every value. **Windy palette** replaces the stops with
 Windy's colour scale (the user's custom one, if set). Add layers below the legends.
 
+The **?** button lists clickable examples that set up the layers and base layer, such as the
+default hiking forecast or clouds over Windy's flight tracker.
+
 Click the map to open a draggable picker with values for the base overlay, stacked layers, and
 wind when Windy animates particles. Use the cogwheel to choose whether to restore the stack and
 base overlay at startup. The browser stores preferences and per-layer settings.

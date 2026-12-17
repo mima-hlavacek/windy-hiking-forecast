@@ -50,8 +50,8 @@
                                 aria-pressed={!row.hidesBelow}
                                 aria-label="Let the layers below {row.label} show through its gaps"
                                 title={row.hidesBelow
-                                    ? "The pattern's gaps show the base map. Click to show the layers below in them."
-                                    : "The pattern's gaps show the layers below. Click to show the base map in them."}
+                                    ? 'Gaps show the base map. Click to show the layers below instead.'
+                                    : 'Gaps show the layers below. Click to show the base map instead.'}
                                 on:click={() => setHidesBelow(row.id, !row.hidesBelow)}
                             >
                                 <svg viewBox="0 0 16 16" aria-hidden="true">
@@ -143,6 +143,16 @@
                 />
             </svg>
         </button>
+        <button
+            type="button"
+            class="slo-button slo-settings-button"
+            aria-haspopup="dialog"
+            aria-label="Examples"
+            title="Examples"
+            on:click={() => examplesDialog.showModal()}
+        >
+            ?
+        </button>
     </div>
 </section>
 
@@ -178,6 +188,48 @@
                 />
             {/key}
         {/if}
+    </div>
+</dialog>
+
+<!-- svelte-ignore a11y-no-noninteractive-element-interactions -->
+<dialog
+    class="slo-dialog"
+    aria-labelledby="slo-examples-title"
+    closedby="any"
+    bind:this={examplesDialog}
+    use:closeOnBackdrop
+    on:keydown|stopPropagation
+>
+    <header class="slo-dialog-header">
+        <h2 id="slo-examples-title">Documentation</h2>
+        <button
+            type="button"
+            class="slo-button slo-dialog-done"
+            on:click={() => examplesDialog.close()}>Done</button
+        >
+    </header>
+    <div class="slo-dialog-body">
+        <p class="slo-examples-intro">The best documentation is an example.</p>
+        <ul class="slo-examples">
+            {#each STACK_EXAMPLES as example (example.id)}
+                {@const available = availableExampleIds.has(example.id)}
+                <li>
+                    <button
+                        type="button"
+                        class="slo-example"
+                        disabled={!available}
+                        on:click={() => applyExample(example)}
+                    >
+                        <strong>{example.name}</strong>
+                        <span>
+                            {available
+                                ? example.description
+                                : 'Not available in this Windy version.'}
+                        </span>
+                    </button>
+                </li>
+            {/each}
+        </ul>
     </div>
 </dialog>
 
@@ -248,6 +300,7 @@
     import DitherStackLayer, { fillsFromTop } from './DitherStackLayer';
     import { sameSource } from './layerSource';
     import { createPickerRows } from './pickerRows';
+    import { STACK_EXAMPLES, withExample } from './examples';
     import config from './pluginConfig';
     import {
         SETTINGS_KEY,
@@ -269,6 +322,7 @@
     } from '@windy/d.ts.files/interpolatorTypes.d';
     import type { FullRenderParameters, LatLon, WeatherParameters } from '@windy/interfaces.d';
     import type { CatalogueEntry, OverlayId } from './catalogue';
+    import type { StackExample } from './examples';
     import type { LayerNotice } from './DitherStackLayer';
     import type { ForecastSource, LayerSource, ProductId } from './layerSource';
     import type { PickerRow } from './pickerRows';
@@ -337,6 +391,9 @@
     ] as const;
     let settings = loadSettings();
     const startup = startupLayers(settings, fallbackOverlay);
+    const availableExampleIds = new Set(
+        STACK_EXAMPLES.filter(example => exampleStack(example) !== null).map(({ id }) => id),
+    );
     settings = { ...settings, stack: startup.stack };
 
     const stackLayer = new DitherStackLayer();
@@ -347,6 +404,7 @@
     let unitsRevision = 0;
     let layerDialog: HTMLDialogElement;
     let settingsDialog: HTMLDialogElement;
+    let examplesDialog: HTMLDialogElement;
     // Kept after the dialog closes, so that the editor stays mounted while its inputs commit on
     // blur.
     let editedLayerId: string | null = null;
@@ -526,6 +584,28 @@
     }
 
     // Hiding is the default, so only a layer that lets the ones below through stores the choice.
+    // The settings don't decide whether an example is available, only Windy's layers do.
+    function exampleStack(example: StackExample): StoredSettings | null {
+        const entryFor = (overlay: OverlayId) => overlayToEntry.get(overlay);
+        return withExample(settings, example, entryFor, isWindyOverlay);
+    }
+
+    // The base overlay is set after the stack, so that the redraw it triggers syncs the new stack.
+    function applyExample(example: StackExample) {
+        const next = exampleStack(example);
+        if (!next?.baseOverlay) {
+            return;
+        }
+        idToPreview = {};
+        updateStack(next);
+        store.set('overlay', next.baseOverlay);
+        examplesDialog.close();
+    }
+
+    function isWindyOverlay(overlay: string): boolean {
+        return Object.hasOwn(overlays, overlay);
+    }
+
     function setHidesBelow(id: string, hidesBelow: boolean) {
         updateStack(withLayer(settings, id, { hidesBelow: hidesBelow ? undefined : false }));
     }
@@ -763,7 +843,7 @@
             raw,
             overlay => overlayToEntry.get(overlay),
             levels,
-            overlay => Object.hasOwn(overlays, overlay),
+            isWindyOverlay,
             fallbackOverlay,
         );
     }
@@ -1322,6 +1402,50 @@
         padding: 12px 16px;
         overflow: auto;
         overscroll-behavior: contain;
+    }
+
+    .slo-examples-intro {
+        margin: 0 0 8px;
+        font-size: 12px;
+        opacity: 0.8;
+    }
+
+    .slo-examples {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        margin: 0;
+        padding: 0;
+        list-style: none;
+    }
+
+    .slo-example {
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+        width: 100%;
+        padding: 8px 10px;
+        border: 1px solid rgba(255, 255, 255, 0.2);
+        border-radius: 6px;
+        background: rgba(255, 255, 255, 0.06);
+        color: inherit;
+        font: inherit;
+        text-align: left;
+        cursor: pointer;
+
+        &:hover:not(:disabled) {
+            background: rgba(255, 255, 255, 0.12);
+        }
+
+        &:disabled {
+            cursor: default;
+            opacity: 0.5;
+        }
+
+        span {
+            font-size: 12px;
+            opacity: 0.8;
+        }
     }
 
     .slo-settings fieldset {
