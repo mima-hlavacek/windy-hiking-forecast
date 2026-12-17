@@ -1269,6 +1269,18 @@
         }
     }
 
+    /* Windy's small mobile pane is used by touch, so the controls match its 24px drag handle. */
+    :global(.plugin-mobile-bottom-small) .slo-legend-action {
+        width: 24px;
+        height: 24px;
+        font-size: 17px;
+
+        svg {
+            width: 16px;
+            height: 16px;
+        }
+    }
+
     /* Lit while the layers below show through, which departs from the default. */
     .slo-legend-below[aria-pressed='true'] {
         background: rgba(255, 255, 255, 0.35);
@@ -1324,6 +1336,24 @@
         font: inherit;
         color-scheme: dark;
         cursor: pointer;
+    }
+
+    /* In Windy's small mobile pane the action bar matches the 24px layer rows, for touch. */
+    :global(.plugin-mobile-bottom-small) {
+        .slo-add-layer {
+            height: 24px;
+        }
+
+        .slo-settings-button {
+            width: 24px;
+            height: 24px;
+            font-size: 15px;
+
+            svg {
+                width: 16px;
+                height: 16px;
+            }
+        }
     }
 
     .slo-button {

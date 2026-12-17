@@ -266,6 +266,18 @@
         height: 10px;
     }
 
+    /* Windy's small mobile pane is used by touch, which needs a taller drag handle. */
+    :global(.plugin-mobile-bottom-small) {
+        .slo-legend-label {
+            min-height: 24px;
+        }
+
+        .slo-legend-grip {
+            width: 8px;
+            height: 13px;
+        }
+    }
+
     .slo-legend-canvas {
         display: block;
         box-sizing: border-box;
